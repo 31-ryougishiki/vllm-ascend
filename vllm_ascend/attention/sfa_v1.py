@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar, TypeVar
 
 import torch
@@ -885,6 +886,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     # `Cannot determine type of "W_UK_T"  [has-type]`.
     W_UV: torch.Tensor
     W_UK_T: torch.Tensor
+    _enable_quant_mla_prolog: bool = False
+    _quant_mla_prolog: Callable | None = None
     weight_dq: torch.Tensor
 
     # A replicated MTP draft may inherit a PCP target's non-trivial interleave
@@ -1045,7 +1048,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.hif8_q_scale_reciprocal: torch.Tensor | None = None
         self.hif8_kv_scale_reciprocal: torch.Tensor | None = None
 
-        self.enable_mlapo = bool(get_ascend_config().enable_mlapo)
+        self._enable_quant_mla_prolog = ascend_config.enable_quant_mla_prolog
+        self.enable_mlapo = bool(ascend_config.enable_mlapo)
 
         self.enable_sp = enable_sp()
         self._initialize_pcp_o_proj()
@@ -1159,7 +1163,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.W_UK_T = maybe_trans_nz(self.W_UK_T)
 
         if self.preprocess_type == PreprocessType.PROLOG_V3 and self.enable_sparse_sfa_c8:
-            if self.sfa_qsfa_kr_cache_dummy is None:
+            if self._quant_mla_prolog is None and self.sfa_qsfa_kr_cache_dummy is None:
                 self.sfa_qsfa_kr_cache_dummy = torch.empty(
                     0,
                     dtype=torch.bfloat16,
@@ -1300,10 +1304,77 @@ class AscendSFAImpl(MLAAttentionImpl):
             reasons.append("NoPE PROLOG_V3 does not support PCP/DCP.")
         return reasons
 
+    def _prepare_quant_mla_prolog(self) -> Callable | None:
+        """Bind the optional MXFP8 operator with ND weights once per target layer."""
+        config = self.vllm_config
+        model = config.model_config
+        if (
+            model.hf_config.model_type != "glm_moe_dsa"
+            or config.kv_transfer_config is not None
+            or self._is_mtp_layer
+            or self.rl_weight_update_enabled
+            or model.dtype != torch.bfloat16
+            or self.kv_cache_dtype != "fp8"
+            or not getattr(model.hf_config, "rope_interleave", False)
+            or self.q_a_layernorm.variance_epsilon != self.kv_a_layernorm.variance_epsilon
+            or get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
+        ):
+            return None
+
+        # Import inside the selected worker only. Other models do not require the wheel.
+        try:
+            from cann_ops_transformer.ops import quant_mla_prolog
+        except ImportError as exc:
+            if exc.name not in ("cann_ops_transformer", "cann_ops_transformer.ops"):
+                raise
+            logger.warning_once("CANN quant_mla_prolog is unavailable; using npu_mla_prolog_v3.")
+            return None
+
+        def nd_projection(linear):
+            # Linear loading produces [K,O] weights and [K/64,O,2] E8M0 scale bytes.
+            # Convert the physical weights to ND before taking logical transposes.
+            weight = torch_npu.npu_format_cast(
+                linear.weight.data, ACL_FORMAT_FRACTAL_ND, customize_dtype=torch.float8_e4m3fn
+            )
+            scale = linear.weight_scale.data.transpose(0, 1).contiguous().view(torch.float8_e8m0fnu)
+            return weight.T.contiguous(), scale
+
+        qkv_weight, qkv_scale = nd_projection(self.fused_qkv_a_proj)
+        qb_weight, qb_scale = nd_projection(self.q_proj)
+        rank = self.q_lora_rank
+        logger.info_once("Selected CANN quant_mla_prolog for MXFP8 SFA (PROLOG_V3).")
+        return partial(
+            quant_mla_prolog,
+            wqa=qkv_weight[:rank],
+            wkva=qkv_weight[rank:],
+            wqb=qb_weight,
+            wkb=self.W_UK_T.data,
+            descale_wqa=qkv_scale[:rank],
+            descale_wkva=qkv_scale[rank:],
+            descale_wqb=qb_scale,
+            norm_weight_qa=self.q_a_layernorm.weight.data.float().contiguous(),
+            norm_weight_kva=self.kv_a_layernorm.weight.data.float().contiguous(),
+            norm_eps=self.q_a_layernorm.variance_epsilon,
+            w_qr_quant_mode=quant_mla_prolog.WQrQuantMode.A8W8_MXFP8,
+            # Grouped FP8 latent, BF16 RoPE and four FP32 descales in one cache slot.
+            qkv_quant_mode=1,
+            cache_mode=quant_mla_prolog.CacheMode.PA_BSND,
+            rope_mode=quant_mla_prolog.RopeMode.ROPE_INTERLEAVE_HALF,
+            return_qr=self.has_indexer,
+        )
+
     def _process_weights_for_fused_prolog_v3(self) -> None:
         assert self.fused_qkv_a_proj is not None
         assert self.q_proj is not None
 
+        if (
+            self._quant_type is AscendW8A8MXFP8DynamicLinearMethod
+            and self._enable_quant_mla_prolog
+            and type(self) is AscendSFAImpl
+        ):
+            self._quant_mla_prolog = self._prepare_quant_mla_prolog()
+            if self._quant_mla_prolog is not None:
+                return
         self._prolog_v3_op = torch_npu.npu_mla_prolog_v3
         if not self.use_rope:
             # Resolve in the model worker before graph capture. CANN's V4
@@ -1711,7 +1782,26 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized for PROLOG_V3"
         assert self.kv_a_layernorm is not None, "kv_a_layernorm must be initialized for PROLOG_V3"
 
+        # Cache the cast once per step, including equivalent DCP slot views.
+        cache_index = (
+            _int64_kv_slots(slot_mapping, attn_metadata) if attn_metadata is not None else slot_mapping.to(torch.int64)
+        ).view(-1)
+
         qt = self._quant_type
+        if qt is AscendW8A8MXFP8DynamicLinearMethod and self._quant_mla_prolog is not None:
+            assert cos is not None and sin is not None
+            token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
+            q, _, qr, qr_scale = self._quant_mla_prolog(
+                x=token_x,
+                descale_x=ds.flatten(1).view(torch.float8_e8m0fnu),
+                kv_cache=kv_cache[0],
+                cache_index=cache_index,
+                rope_cos=cos.reshape(-1, self.qk_rope_head_dim).contiguous(),
+                rope_sin=sin.reshape(-1, self.qk_rope_head_dim).contiguous(),
+            )
+            nope, pe = q.split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
+            return hidden_states, nope.contiguous(), pe.contiguous(), (qr, qr_scale) if self.has_indexer else None
+
         use_c8 = self.enable_sparse_sfa_c8
 
         common: dict[str, Any] = dict(
@@ -1751,11 +1841,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             sin = sin.view(sin.shape[0], sin.shape[-1])
         else:
             cos = sin = None
-        # Cache the cast once per step, including equivalent DCP slot views.
-        cache_index = (
-            _int64_kv_slots(slot_mapping, attn_metadata) if attn_metadata is not None else slot_mapping.to(torch.int64)
-        ).view(-1)
-
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
                 token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)

@@ -19,6 +19,7 @@
 import math
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -59,6 +60,8 @@ from tests.e2e.pull_request.one_card.attention_utils import (  # noqa: E402
     create_vllm_config,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl  # noqa: E402
+from vllm_ascend.device.device_config import is_950  # noqa: E402
+from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod  # noqa: E402
 
 SPARSE_COUNT = 2048  # indexer_select_post_process (sfa_v1)
 
@@ -489,3 +492,78 @@ def test_sfa_sparse_flash_attention_precision(
         vllm_config,
         tensor_parallel_size=tensor_parallel_size,
     )
+
+
+@pytest.mark.parametrize("has_indexer", [True, False])
+def test_quant_mla_prolog_matches_v3(has_indexer):
+    """Compare both prologs on the same MXFP8 projections and cross-page slots."""
+    if not is_950():
+        pytest.skip("requires Ascend 950")
+    ops = pytest.importorskip("cann_ops_transformer.ops")
+    if not hasattr(ops, "quant_mla_prolog"):
+        pytest.skip("requires CANN QuantMlaProlog")
+
+    gen = torch.Generator().manual_seed(42)
+    tokens, hidden_size, heads = 3, 6144, 8
+    rank, latent, nope, rope = 2048, 512, 192, 64
+
+    def bf16(*shape):
+        return torch.randn(shape, generator=gen).bfloat16().npu()
+
+    def projection(k, n):
+        weight = (bf16(k, n) * 0.125).to(torch.float8_e4m3fn)
+        scale = torch.randint(125, 129, (k // 64, n, 2), generator=gen, dtype=torch.uint8).npu()
+        return SimpleNamespace(weight=weight, weight_scale=scale)
+
+    layer = AscendSFAImpl.__new__(AscendSFAImpl)
+    model = SimpleNamespace(
+        dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type="glm_moe_dsa", rope_interleave=True)
+    )
+    layer.vllm_config = SimpleNamespace(model_config=model, kv_transfer_config=None)
+    layer.use_rope = layer.enable_sparse_sfa_c8 = True
+    layer._is_mtp_layer = layer.is_kv_consumer = layer.rl_weight_update_enabled = False
+    layer._quant_type = AscendW8A8MXFP8DynamicLinearMethod
+    layer.kv_cache_dtype, layer.c8_cache_dtype = "fp8", torch.float8_e4m3fn
+    layer.q_lora_rank, layer.kv_lora_rank, layer.qk_rope_head_dim = rank, latent, rope
+    layer.local_num_heads, layer.sfa_qsfa_tile_size = heads, 128
+    layer.has_indexer = has_indexer
+    layer.q_a_layernorm = SimpleNamespace(weight=bf16(rank).float(), variance_epsilon=1e-5)
+    layer.kv_a_layernorm = SimpleNamespace(weight=bf16(latent).float(), variance_epsilon=1e-5)
+    layer.fused_qkv_a_proj = projection(hidden_size, rank + latent + rope)
+    layer.q_proj = projection(rank, heads * (nope + rope))
+    layer.W_UK_T = bf16(heads, nope, latent)
+    layer.sfa_qsfa_k_nope_clip_alpha = None
+    layer.sfa_qsfa_kr_cache_dummy = torch.empty(0, dtype=torch.bfloat16, device="npu")
+    hidden = bf16(tokens, hidden_size)
+    angle = bf16(tokens, rope // 2).repeat(1, 2)
+    cos, sin = angle.cos(), angle.sin()
+    slots = torch.tensor([127, 128, -1], dtype=torch.int64, device="npu")
+
+    def run(enabled):
+        layer._enable_quant_mla_prolog = enabled
+        layer._process_weights_for_fused_prolog_v3()
+        assert (layer._quant_mla_prolog is not None) == enabled
+        cache = torch.zeros(2, 128, 1, 656, dtype=torch.uint8, device="npu").view(torch.float8_e4m3fn)
+        _, q, qpe, qr = layer._sfa_preprocess_prolog_v3(hidden, (cache,), cos, sin, slots)
+        raw = cache.view(torch.uint8).cpu().view(256, -1)
+        assert raw.any(dim=1).nonzero().flatten().tolist() == [127, 128]
+        rows = raw[127:129]
+        k = rows[:, :512].contiguous().view(torch.float8_e4m3fn).float().view(2, 4, 128)
+        k_scale = rows[:, 640:].contiguous().view(torch.float32).unsqueeze(-1)
+        outputs = [
+            q.float().cpu(),
+            qpe.float().cpu(),
+            k * k_scale,
+            rows[:, 512:640].contiguous().view(torch.bfloat16).float(),
+        ]
+        if has_indexer:
+            query, scale = qr
+            outputs.append(
+                query.float().cpu().view(tokens, -1, 32) * scale.view(torch.float8_e8m0fnu).float().cpu().unsqueeze(-1)
+            )
+        return outputs
+
+    reference, candidate = run(False), run(True)
+    for expected, actual in zip(reference, candidate, strict=True):
+        torch.testing.assert_close(actual.norm(), expected.norm(), rtol=0.02, atol=0.0)
+        assert torch.nn.functional.cosine_similarity(actual.reshape(-1), expected.reshape(-1), dim=0) > 0.999
