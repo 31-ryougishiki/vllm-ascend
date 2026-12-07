@@ -269,6 +269,12 @@ def qsmla(
         raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
     task_metadata = plans[ratio]
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
+    # This 950DT DSL uses a fixed 64-head tile. Attention and sinks are per
+    # query head with a shared KV head. Discard the extra output heads.
+    local_heads = q.shape[1]
+    if local_heads == 16:
+        q = torch.nn.functional.pad(q, (0, 0, 0, 64 - local_heads))
+        sinks = torch.nn.functional.pad(sinks, (0, 64 - local_heads))
     output, _ = ops.mixed_quant_sparse_flash_mla(
         q,
         ori_kv=ori_kv,
@@ -290,7 +296,7 @@ def qsmla(
         layout_kv="PA_BBND",
         return_softmax_lse=False,
     )
-    return output
+    return output[:, :local_heads].contiguous() if local_heads == 16 else output
 
 
 def write_attention_cache(
