@@ -1,5 +1,6 @@
 """Host-clock KV timings. Set VLLM_ASCEND_KV_STAGE_TIMING=1 to emit them at INFO."""
 
+import contextvars
 import json
 import logging
 import os
@@ -7,8 +8,41 @@ import queue
 import threading
 import time
 
+from vllm_ascend import envs
+
 LOGGER = logging.getLogger("vllm.kv_stages")
-LEVEL = logging.INFO if os.environ.get("VLLM_ASCEND_KV_STAGE_TIMING") == "1" else logging.DEBUG
+LEVEL = logging.INFO if envs.VLLM_ASCEND_KV_STAGE_TIMING else logging.DEBUG
+
+
+TRACE_PREFIX = envs.VLLM_ASCEND_KV_TRACE_PREFIX
+REQUEST_ID = contextvars.ContextVar("kv_stage_request_id", default=None)
+
+
+def selected(request_id):
+    return bool(TRACE_PREFIX) and request_id.startswith(
+        (TRACE_PREFIX, "cmpl-" + TRACE_PREFIX, "chatcmpl-" + TRACE_PREFIX)
+    )
+
+
+def batch_fields(request_ids):
+    if not TRACE_PREFIX:
+        return {}
+    matched = [rid for rid in request_ids if selected(rid)]
+    return {"request_ids": matched, "batch_size": len(request_ids)} if matched else {}
+
+
+def batch_call(stage, request_ids, method, *args, **kwargs):
+    fields = batch_fields(request_ids)
+    begin = start() if fields else None
+    if begin is None:
+        return method(*args, **kwargs)
+    try:
+        result = method(*args, **kwargs)
+    except Exception:
+        finish(begin, stage, status="exception", **fields)
+        raise
+    finish(begin, stage, **fields)
+    return result
 
 
 def start():
@@ -20,6 +54,9 @@ def finish(begin, stage, *, end=None, **fields):
         return
     if end is None:
         end = time.perf_counter_ns()
+    current_id = REQUEST_ID.get()
+    if current_id is not None:
+        fields.setdefault("request_id", current_id)
     LOGGER.log(
         LEVEL,
         "KV_STAGE %s",
@@ -40,11 +77,14 @@ def request_call(request_id, stage, method, *args, **kwargs):
     begin = start()
     if begin is None:
         return method(*args, **kwargs)
+    token = REQUEST_ID.set(request_id)
     try:
         result = method(*args, **kwargs)
     except Exception:
         finish(begin, stage, request_id=request_id, status="exception")
         raise
+    finally:
+        REQUEST_ID.reset(token)
     finish(begin, stage, request_id=request_id)
     return result
 

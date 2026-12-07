@@ -339,7 +339,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         result = self.connector_scheduler.build_connector_meta(scheduler_output)
         if begin is not None and scheduler_output.total_num_scheduled_tokens:
             stage_timing.finish(
-                begin, "scheduler.build_connector_meta", scheduled_tokens=scheduler_output.total_num_scheduled_tokens
+                begin,
+                "scheduler.build_connector_meta",
+                scheduled_tokens=scheduler_output.total_num_scheduled_tokens,
+                **stage_timing.batch_fields(scheduler_output.num_scheduled_tokens),
             )
         return result
 

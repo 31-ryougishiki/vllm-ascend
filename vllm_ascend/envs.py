@@ -89,6 +89,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_VERSION": lambda: os.getenv("VLLM_VERSION", None),
     # Whether to anbale dynamic EPLB
     "DYNAMIC_EPLB": lambda: os.getenv("DYNAMIC_EPLB", "false").lower(),
+    # Non-sensitive diagnostics shared at process startup by the standalone PD proxy,
+    # SDK probes, and vLLM workers. Probes and the proxy have no VllmConfig.
+    # Set 1 to emit host-clock KV stage timings at INFO; 0 (default) uses DEBUG.
+    "VLLM_ASCEND_KV_STAGE_TIMING": lambda: _bool_env("VLLM_ASCEND_KV_STAGE_TIMING", False),
+    # Non-sensitive request-ID prefix for selected worker batch spans. Any nonempty
+    # string selects matching request IDs; the default empty string disables selection.
+    "VLLM_ASCEND_KV_TRACE_PREFIX": lambda: os.getenv("VLLM_ASCEND_KV_TRACE_PREFIX", ""),
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),

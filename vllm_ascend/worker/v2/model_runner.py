@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import functools
 import inspect
 import logging
 from collections.abc import Mapping
@@ -78,6 +79,7 @@ from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.distributed.kv_transfer import stage_timing
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
     configure_dspark_kv_transfer,
@@ -400,7 +402,12 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
+        if stage_timing.TRACE_PREFIX and state is not None:
+            output = stage_timing.batch_call(
+                "worker.sample_tokens", state.input_batch.req_ids, super().sample_tokens, grammar_output
+            )
+        else:
+            output = super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -796,7 +803,12 @@ class NPUModelRunner(GPUModelRunner):
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
-                output = super().execute_model(
+                execute = super().execute_model
+                if stage_timing.TRACE_PREFIX and not dummy_run and not is_profile:
+                    execute = functools.partial(
+                        stage_timing.batch_call, "worker.execute_model", scheduler_output.num_scheduled_tokens, execute
+                    )
+                output = execute(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
                     dummy_run=dummy_run,

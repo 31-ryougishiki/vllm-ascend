@@ -145,6 +145,7 @@ except ImportError:
     # Run as a standalone script: the script's own directory is on sys.path.
     from sse_frame_parser import SSEFrameParser
 
+stage_timing = None
 logger = logging.getLogger(__name__)
 
 try:
@@ -226,13 +227,21 @@ class RolePools:
     tainted: set[str] = field(default_factory=set)
 
 
-def setup_logging(log_level: str) -> None:
+def setup_logging(log_level: str, trace_kv_requests: bool = False) -> None:
+    global stage_timing
+    if trace_kv_requests:
+        # Only traced deployments require the vllm-ascend package on the proxy.
+        from vllm_ascend.distributed.kv_transfer import stage_timing as kv_stage_timing
+
+        stage_timing = kv_stage_timing
     logging.basicConfig(
         level=logging.WARNING,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
         force=True,
     )
     logger.setLevel(getattr(logging, log_level.upper()))
+    if stage_timing is not None:
+        stage_timing.LOGGER.setLevel(stage_timing.LEVEL)
 
 
 def conversation_affinity_key(req_data: dict) -> str | None:
@@ -745,6 +754,9 @@ def parse_args() -> argparse.Namespace:
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
         help="Log level for the proxy server.",
     )
+    parser.add_argument(
+        "--trace-kv-requests", action="store_true", help="Emit spans for selected KV profiling request IDs."
+    )
     args = parser.parse_args()
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
         raise ValueError("Number of prefiller hosts must match number of prefiller ports")
@@ -825,7 +837,7 @@ app = FastAPI(lifespan=lifespan)
 
 
 def create_app():
-    setup_logging(get_global_args().log_level)
+    setup_logging(get_global_args().log_level, get_global_args().trace_kv_requests)
     return app
 
 
@@ -1082,6 +1094,11 @@ async def handle_completions_impl(api: str, request: Request):
     runtime = get_runtime()
     args = get_global_args()
     request_released = False
+    trace_id = request.headers.get("X-Request-Id", "")
+    traced = stage_timing is not None and stage_timing.selected(trace_id)
+    if traced:
+        received = time.perf_counter_ns()
+        stage_timing.finish(received, "proxy.receive", end=received, request_id=trace_id)
     try:
         req_data = await request.json()
         if args.enable_prefill_affinity and (session_id := request.headers.get("X-Session-Id")):
@@ -1090,7 +1107,11 @@ async def handle_completions_impl(api: str, request: Request):
             req_data["request_id"] = request_id
         req_body = await request.body()
         request_length = len(req_body)
+        if traced:
+            prefill_start = time.perf_counter_ns()
         instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
+        if traced:
+            stage_timing.finish(prefill_start, "proxy.assign_and_prefill", request_id=trace_id)
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
 
@@ -1119,7 +1140,11 @@ async def handle_completions_impl(api: str, request: Request):
             base_delay=args.retry_delay,
         )
         try:
+            if traced:
+                decode_start = time.perf_counter_ns()
             preopened_first = await preopened_gen.__anext__()
+            if traced:
+                stage_timing.finish(decode_start, "proxy.decode_first_chunk", request_id=trace_id)
         except asyncio.CancelledError:
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
@@ -1285,6 +1310,8 @@ async def handle_completions_impl(api: str, request: Request):
                 await _finish_instance(runtime, instance_info, release_prefill_kv=not released_kv)
                 released_kv = True
                 request_released = True
+                if traced:
+                    stage_timing.finish(received, "proxy.request_lifetime", request_id=trace_id)
 
         media_type = "text/event-stream; charset=utf-8" if stream_flag else "application/json"
         return StreamingResponse(generate_stream(), media_type=media_type)
@@ -1440,7 +1467,7 @@ async def handle_remove_instances(request: Request):
 
 if __name__ == "__main__":
     global_args = parse_args()
-    setup_logging(global_args.log_level)
+    setup_logging(global_args.log_level, global_args.trace_kv_requests)
     bootstrap_parent_process(global_args)
     import uvicorn
 
