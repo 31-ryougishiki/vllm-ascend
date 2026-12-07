@@ -150,6 +150,8 @@ class HardwareCapability(Enum):
     KDA_INT8_QUANT_OVERLAP = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
+    # Use the arch22 C8 sparse attention kernel with a resident wide page table.
+    QSFA_WIDE_PAGE_TABLE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
@@ -444,6 +446,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,
+                HardwareCapability.QSFA_WIDE_PAGE_TABLE,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
                 # quant paths (arch22 kernel, e.g.
                 # mega_moe_kernel_a2_bf16_w4a8.hpp). CANN_MEGAMOE_MXFP is

@@ -217,6 +217,18 @@ kv_quant_sparse_flash_attention_vllm(__gm__ uint8_t *query, __gm__ uint8_t *key,
                 actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling, tPipe);
         }
     } else {
+        if constexpr (PAGE_ATTENTION && static_cast<QSFA_LAYOUT>(LAYOUT_T) == QSFA_LAYOUT::TND &&
+                      TEMPLATE_MODE == V_TEMPLATE) {
+            const auto &p = meta->baseParams;
+            if (p.dSizeVInput == 656 && p.blockSize == 128 && p.nNumOfQInOneGroup == 64 &&
+                p.sparseBlockSize == 1 && p.sparseBlockCount == 2048 && p.sparseMode == 3 &&
+                p.maxBlockNumPerBatch > 1024 && p.maxBlockNumPerBatch <= 2048) {
+                DispatchKernelArch22<Q, FLASH_DECODE, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE, false, true>(
+                    query, key, value, sparseIndices, keyScale, valueScale, blocktable, actualSeqLengthsQuery,
+                    actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling, tPipe);
+                return;
+            }
+        }
         DispatchKernelArch22<Q, FLASH_DECODE, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE, false, false>(
             query, key, value, sparseIndices, keyScale, valueScale, blocktable, actualSeqLengthsQuery,
             actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling, tPipe);

@@ -34,6 +34,8 @@ from vllm_ascend.attention.sfa_v1 import (
 )
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_packed_bytes
 from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8LinearMethod,
@@ -558,6 +560,42 @@ class TestAscendSFAKVQuantSparseAttention(TestBase):
         self.assertEqual(call_kwargs["key_quant_mode"], 2)
         self.assertEqual(call_kwargs["tile_size"], 128)
         self.assertNotIn("return_softmax_lse", call_kwargs)
+
+    def test_rope64_wide_page_table_dispatch(self):
+        impl = SimpleNamespace(is_kimi_k31=False, qk_rope_head_dim=64, scale=576**-0.5)
+        q = torch.empty(1024, 64, 576, dtype=torch.bfloat16, device="meta")
+        kv = torch.empty(62734, 128, 1, 656, dtype=torch.int8, device="meta")
+        topk = torch.empty(1024, 1, 2048, dtype=torch.int32, device="meta")
+        lens = torch.empty(2, dtype=torch.int32, device="meta")
+        for device, width, enabled, use_custom in (
+            (AscendDeviceType.A2, 1563, True, True),
+            (AscendDeviceType.A2, 1024, True, False),
+            (AscendDeviceType.A2, 2049, True, False),
+            (AscendDeviceType.A2, 1563, False, False),
+            (AscendDeviceType.A3, 1563, True, False),
+            (AscendDeviceType.A5, 1563, True, False),
+        ):
+            meta = SimpleNamespace(block_table=torch.empty(2, width, dtype=torch.int32, device="meta"))
+            with (
+                self.subTest(device=device, width=width, enabled=enabled),
+                patch(
+                    "vllm_ascend.device.device_op.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device),
+                ),
+                patch("vllm_ascend.utils.enable_custom_op", return_value=enabled),
+                patch.object(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", create=True) as custom,
+                patch(
+                    "vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention", create=True
+                ) as cann,
+            ):
+                custom.return_value = (q, None, None)
+                cann.return_value = q
+                result = BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+                    impl, q[..., :512], q[..., 512:], (kv,), topk, meta, lens, lens
+                )
+                self.assertIs(result, q)
+                self.assertEqual(custom.call_count, int(use_custom))
+                self.assertEqual(cann.call_count, int(not use_custom))
 
     def test_prolog_v3_enables_packed_int8_kv_cache(self):
         self._check_prolog_v3_enables_packed_kv_cache(AscendW8A8DynamicLinearMethod)

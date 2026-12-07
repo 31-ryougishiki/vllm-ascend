@@ -784,6 +784,29 @@ class BaseDeviceAdaptor:
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
             )
+        if (
+            get_current_hardware_profile().supports(HardwareCapability.QSFA_WIDE_PAGE_TABLE)
+            and query.shape == (1024, 64, 576)
+            and query.dtype in (torch.bfloat16, torch.float16)
+            and kv.dtype == torch.int8
+            and kv.shape[1:] == (128, 1, 656)
+            and kv.is_contiguous()
+            and topk_indices.dtype == torch.int32
+            and topk_indices.shape == (query.shape[0], 1, 2048)
+            and topk_indices.is_contiguous()
+            and block_table is not None
+            and block_table.ndim == 2
+            and block_table.dtype == torch.int32
+            and 1024 < block_table.shape[1] <= 2048
+            and block_table.is_contiguous()
+            and rope_head_dim == 64
+            and sparse_mode == 3
+            and kwargs["tile_size"] == 128
+        ):
+            from vllm_ascend.utils import enable_custom_op
+
+            if enable_custom_op():
+                return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(**kwargs, return_softmax_lse=False)
         return torch_npu.npu_kv_quant_sparse_flash_attention(**kwargs)
 
     # ===== SWA / Compressor KV Scatter =====

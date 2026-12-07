@@ -218,15 +218,20 @@ private:
     int64_t sparseBlockSize_ = 1;
     int64_t sparseBlockCount_ = 0;
     int64_t s2BaseSize_ = 0;
-    // The address-table buffer is a 4-KiB allocation; one page-table entry is INT32.
-    static constexpr int32_t ADDRESS_TABLE_CACHE_PAGES =
-        ConstInfo::BUFFER_SIZE_BYTE_4K / sizeof(int32_t);
+    // RoPE64/top-2048 reuses one batch's page table across query rows. Trade
+    // whole-query address storage for the wider table within the same 12 KiB.
+    static constexpr bool CACHE_WIDE_ROPE_TABLE = QSFAT::adaptiveAddresses && !QSFAT::noRope;
+    static constexpr uint32_t TABLE_BYTES = CACHE_WIDE_ROPE_TABLE ?
+        ConstInfo::BUFFER_SIZE_BYTE_8K : ConstInfo::BUFFER_SIZE_BYTE_4K;
+    static constexpr uint32_t VALID_SIZE_BYTES = CACHE_WIDE_ROPE_TABLE ?
+        ConstInfo::BUFFER_SIZE_BYTE_4K : ConstInfo::BUFFER_SIZE_BYTE_8K;
+    static constexpr int32_t ADDRESS_TABLE_CACHE_PAGES = TABLE_BYTES / sizeof(int32_t);
     static constexpr int32_t ADDRESS_TABLE_SEGMENT_PAGES = ADDRESS_TABLE_CACHE_PAGES;
     // Temporary table staging reuses the existing 32-KiB inputBuff2.
     static constexpr int32_t ADDRESS_TABLE_MAX_PAGES =
         ConstInfo::BUFFER_SIZE_BYTE_32K / sizeof(int32_t);
     static constexpr int32_t ADDRESS_RESULT_CAPACITY =
-        ConstInfo::BUFFER_SIZE_BYTE_8K / sizeof(int32_t) - 512;
+        VALID_SIZE_BYTES / sizeof(int32_t) - 512;
     int32_t largeTableCount_ = 0;
     int32_t largeTableBatch_ = -1;
     int32_t largeTableBegin_ = -1;
@@ -247,7 +252,7 @@ template <typename QSFAT> __aicore__ inline void QSFAVectorService<QSFAT>::InitB
 
     pipe->InitBuffer(tmpBuff1, ConstInfo::BUFFER_SIZE_BYTE_32K);
     pipe->InitBuffer(tmpBuff2, ConstInfo::BUFFER_SIZE_BYTE_8K);
-    pipe->InitBuffer(v0ValidSizeBuff, ConstInfo::BUFFER_SIZE_BYTE_8K);
+    pipe->InitBuffer(v0ValidSizeBuff, VALID_SIZE_BYTES);
 
     pipe->InitBuffer(softmaxMaxBuff, ConstInfo::BUFFER_SIZE_BYTE_512B * constInfo.preLoadNum);
     pipe->InitBuffer(softmaxExpBuff, ConstInfo::BUFFER_SIZE_BYTE_512B * constInfo.preLoadNum);
@@ -266,7 +271,7 @@ template <typename QSFAT> __aicore__ inline void QSFAVectorService<QSFAT>::InitB
     kvMergUb_ = inputBuff1.Get<KV_T>();
 
     v0ValidSizeUb_ = v0ValidSizeBuff.Get<int32_t>();
-    pipe->InitBuffer(addressTableBuff_, ConstInfo::BUFFER_SIZE_BYTE_4K);
+    pipe->InitBuffer(addressTableBuff_, TABLE_BYTES);
 }
 
 template <typename QSFAT>
@@ -1374,7 +1379,9 @@ __aicore__ inline bool QSFAVectorService<QSFAT>::PrepareAddressBatch( int64_t to
     }
     const int32_t minPage = minIndex >> 7;
     const int32_t maxPage = maxIndex >> 7;
-    const int64_t effectivePages = (indexLimit + 127) / 128;
+    // Load the full, bounded row on the first tile of the batch. Causal
+    // visibility still uses indexLimit, even as it grows across queries.
+    const int64_t effectivePages = CACHE_WIDE_ROPE_TABLE ? tableWidth : (indexLimit + 127) / 128;
     const int64_t batchBase = info.bIdx * tableWidth;
     const bool cachedWindow = largeTableBatch_ == static_cast<int32_t>(info.bIdx) &&
         minPage >= largeTableBegin_ && maxPage < largeTableBegin_ + largeTableCount_;
@@ -1659,7 +1666,7 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
     bool useQueryAddresses = false;
     bool useAddressSegments = false;
     if constexpr (PAGE_ATTENTION && TEMPLATE_MODE == V_TEMPLATE) {
-        // The cache occupies the unused upper 6KB of v0ValidSizeBuff.
+        // Physical row addresses follow the valid-size metadata.
         // Capacity is ADDRESS_RESULT_CAPACITY INT32 row addresses per AIV.
         if (sparseBlockSize_ == 1 && kvCacheBlockShift_ == 7 && s2BaseSize_ == 512 && sparseBlockCount_ > 0 &&
             !kvVecRunInfo.tndIsS2SplitCore && constInfo.maxBlockNumPerBatch > 0 &&
