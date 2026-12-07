@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.distributed.kv_transfer import stage_timing
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
@@ -277,7 +278,14 @@ class BaseKVPoolScheduler(ABC):
         # it drops a local sub-block tail only if the remote hit strictly
         # extends it.
 
+        begin = stage_timing.start()
         lookup_result = self._lookup_external_hit_tokens(request, num_computed_tokens)
+        stage_timing.finish(
+            begin,
+            "scheduler.pool_lookup",
+            request_id=request.request_id,
+            hit_tokens=lookup_result.hit_length if lookup_result else 0,
+        )
         if lookup_result is None or not lookup_result.hit_length:
             return 0, False
         num_external_hit_tokens = lookup_result.hit_length

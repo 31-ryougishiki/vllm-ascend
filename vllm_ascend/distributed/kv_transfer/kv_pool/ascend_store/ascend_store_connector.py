@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.distributed.kv_transfer import stage_timing
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
 )
@@ -319,14 +320,28 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
+        begin = stage_timing.start()
+        result = self.connector_scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
+        stage_timing.finish(
+            begin,
+            "scheduler.update_state_after_alloc",
+            request_id=request.request_id,
+            external_tokens=num_external_tokens,
+        )
+        return result
 
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.build_connector_meta(scheduler_output)
+        begin = stage_timing.start()
+        result = self.connector_scheduler.build_connector_meta(scheduler_output)
+        if begin is not None and scheduler_output.total_num_scheduled_tokens:
+            stage_timing.finish(
+                begin, "scheduler.build_connector_meta", scheduled_tokens=scheduler_output.total_num_scheduled_tokens
+            )
+        return result
 
     def request_finished(
         self,

@@ -9,6 +9,7 @@ import torch
 from vllm.config import ParallelConfig
 from vllm.logger import logger
 
+from vllm_ascend.distributed.kv_transfer import stage_timing
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
@@ -342,8 +343,13 @@ class MemcacheBackend(Backend):
                         require_aligned_batch_results(
                             "HiSparse Memcache GET",
                             keys[begin:end],
-                            self.store.batch_get_into_layers(
-                                keys[begin:end], addrs[begin:end], sizes[begin:end], direction.value
+                            stage_timing.memcache_batch(
+                                "pool.get",
+                                self.store.batch_get_into_layers,
+                                keys[begin:end],
+                                addrs[begin:end],
+                                sizes[begin:end],
+                                direction,
                             ),
                         )
                     )
@@ -578,7 +584,9 @@ class MemcacheBackend(Backend):
             return
         assert self.store is not None
         try:
-            res = self.store.batch_get_into_layers(key, addr, size, MmcDirect.COPY_G2L.value)
+            res = stage_timing.memcache_batch(
+                "pool.get", self.store.batch_get_into_layers, key, addr, size, MmcDirect.COPY_G2L
+            )
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -617,7 +625,7 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         try:
             direction = MmcDirect.COPY_H2G if memory_location is MemoryLocation.HOST else MmcDirect.COPY_L2G
-            res = self.store.batch_put_from_layers(key, addr, size, direction.value)
+            res = stage_timing.memcache_batch("pool.put", self.store.batch_put_from_layers, key, addr, size, direction)
             if memory_location is not None:
                 res = require_aligned_batch_results("HiSparse Memcache PUT", key, res)
             failed_codes = [int(value) for value in res if value != 0]

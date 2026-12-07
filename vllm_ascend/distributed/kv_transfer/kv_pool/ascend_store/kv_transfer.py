@@ -12,6 +12,7 @@ from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 
+from vllm_ascend.distributed.kv_transfer import stage_timing
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
@@ -94,7 +95,9 @@ class KVTransferThread(threading.Thread):
         # consumer has drained the queue, leaving work with no live consumer.
         self._request_submit_lock = threading.Lock()
         self._stopping = threading.Event()
-        self.request_queue: queue.Queue[Any] = queue.Queue()
+        self.request_queue: queue.Queue[Any] = (
+            stage_timing.TimedTransferQueue() if stage_timing.start() is not None else queue.Queue()
+        )
         self.finished_requests: set[str] = set()
         self.failed_requests: set[str] = set()
         self.kv_event_lock = threading.Lock()
@@ -829,7 +832,9 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # A boundary value is a complete physical page/checkpoint, keyed by
         # its logical hash boundary. Never slice a head-major page by bytes.
         if current_event is not None:
+            wait_begin = stage_timing.start()
             current_event.synchronize()
+            stage_timing.finish(wait_begin, "pool.npu_ready_wait", request_id=req_meta.req_id)
         boundary_values = {}
         assert req_meta.boundary_puts is not None
         for group, block, boundary in req_meta.boundary_puts:
@@ -851,7 +856,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
+        result = stage_timing.request_call(req_meta.req_id, "pool.backend_put", self.m_store.put, keys, adds, sizes)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
                 return False
@@ -1135,7 +1140,9 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 )
                 return False
             if current_event is not None:
+                wait_begin = stage_timing.start()
                 current_event.synchronize()
+                stage_timing.finish(wait_begin, "pool.npu_ready_wait", request_id=req_meta.req_id)
                 # This request's readiness event covers all subsequent group PUTs.
                 current_event = None
             put_result: bool | list[bool] | None
@@ -1143,12 +1150,22 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 memory_location = (
                     MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
                 )
-                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
+                put_result = stage_timing.request_call(
+                    req_meta.req_id,
+                    "pool.backend_put",
+                    self.m_store.put,
+                    keys,
+                    addrs,
+                    sizes,
+                    memory_location=memory_location,
+                )
                 if put_result is None:
                     logger.error("KV store returned no bulk PUT status for request %s", req_id)
                     return False
             else:
-                put_result = self.m_store.put(keys, addrs, sizes)
+                put_result = stage_timing.request_call(
+                    req_meta.req_id, "pool.backend_put", self.m_store.put, keys, addrs, sizes
+                )
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
@@ -1334,7 +1351,9 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             )
             load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
             if memory_locations is None:
-                ret = self.m_store.get(key_list, addr_list, size_list)
+                ret = stage_timing.request_call(
+                    req_id, "pool.backend_get", self.m_store.get, key_list, addr_list, size_list
+                )
             else:
                 ret = get_bulk_by_memory_location(
                     self.m_store,

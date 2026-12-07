@@ -54,6 +54,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.distributed.kv_transfer import stage_timing
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
@@ -586,6 +587,7 @@ class KVCacheRecvingThread(threading.Thread):
                 "request_id": request_id,
                 "local_block_ids": local_block_ids,
                 "remote_block_ids": remote_block_ids,
+                "stage_queued_ns": stage_timing.start(),
                 "remote_engine_id": remote_engine_id,
                 "remote_request_id": remote_request_id,
                 "remote_host": remote_host,
@@ -689,6 +691,7 @@ class KVCacheRecvingThread(threading.Thread):
             return has_finished_marker
 
     def _handle_request(self, req_meta: dict[str, Any]):
+        stage_timing.finish(req_meta.get("stage_queued_ns"), "pd.queue", request_id=req_meta["request_id"])
         request_id = req_meta["request_id"]
         remote_request_id = req_meta["remote_request_id"]
         remote_host = req_meta["remote_host"]
@@ -831,7 +834,17 @@ class KVCacheRecvingThread(threading.Thread):
                     dst_list.append(dst)
                     length_list.append(length)
 
+        begin = stage_timing.start()
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
+        if begin is not None:
+            stage_timing.finish(
+                begin,
+                "pd.npu_to_npu",
+                request_id=req_meta["request_id"],
+                remote_request_id=req_meta["remote_request_id"],
+                bytes=sum(length_list),
+                result=ret,
+            )
         if ret < 0:
             logger.error(
                 "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
@@ -931,7 +944,17 @@ class KVCacheRecvingThread(threading.Thread):
                 dst_list.append(dst)
                 length_list.append(length)
 
+        begin = stage_timing.start()
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
+        if begin is not None:
+            stage_timing.finish(
+                begin,
+                "pd.npu_to_npu",
+                request_id=req_meta["request_id"],
+                remote_request_id=req_meta["remote_request_id"],
+                bytes=sum(length_list),
+                result=ret,
+            )
         if ret < 0:
             logger.error(
                 "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",

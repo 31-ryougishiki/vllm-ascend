@@ -30,6 +30,7 @@ from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
+from vllm_ascend.distributed.kv_transfer import stage_timing
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
@@ -1656,8 +1657,10 @@ class KVPoolWorker(BaseKVPoolWorker):
                 key_list_c[:3],
             )
             load_get_start = time.perf_counter()
-            self._wait_for_block_zeroing_before_get()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            stage_timing.request_call(request.req_id, "pool.block_zero_wait", self._wait_for_block_zeroing_before_get)
+            ret = stage_timing.request_call(
+                request.req_id, "pool.backend_get", self.m_store.get, key_list_c, addr_list_c, size_list_c
+            )
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
