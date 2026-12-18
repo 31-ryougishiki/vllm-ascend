@@ -882,6 +882,13 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        from vllm_ascend.models.glm53_41 import configure_glm53_prefill
+
+        if (depth := configure_glm53_prefill(vllm_config)) is not None:
+            logger.warning(
+                "GLM-5.3 benchmark only: first %d layers without MTP. Generated text is not representative.", depth
+            )
+
         _validate_speculative_watermarking(vllm_config)
         _normalize_sleep_backend(vllm_config.model_config)
 

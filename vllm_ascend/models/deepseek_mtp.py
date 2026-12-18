@@ -9,6 +9,7 @@ from vllm.model_executor.models.deepseek_v2 import GlmMoeDsaForCausalLM
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.models.glm53_41 import skip_glm53_weight
 from vllm_ascend.utils import is_rot_weight_used
 
 
@@ -78,7 +79,13 @@ class AscendGlmMoeDsaForCausalLM(GlmMoeDsaForCausalLM):
             # EPLB maps and expert weights must describe the same local layers.
             self.num_moe_layers = len(self.moe_layers)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        # The default loader can skip entire safetensors shards.
+        return skip_glm53_weight(name, self.config.num_hidden_layers)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # Mixed shards and older loaders still yield omitted layers.
+        weights = ((name, tensor) for name, tensor in weights if not self.is_unused_checkpoint_weight(name))
         mapper = WeightsMapper(orig_to_new_prefix={"rot.": None})
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=mapper)
