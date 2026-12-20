@@ -33,6 +33,7 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.block_ranges import BlockRanges
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakePPTransferMetadata,
@@ -1168,23 +1169,13 @@ class MooncakePullRecvingThread(threading.Thread):
         if not any(local_block_ids for local_block_ids, _ in block_ids_by_request.values()):
             return
 
-        single_block_ids_by_request = {
-            request_id: (
-                [[block_id] for block_id in local_block_ids],
-                [[block_id] for block_id in remote_block_ids],
-            )
-            for request_id, (local_block_ids, remote_block_ids) in block_ids_by_request.items()
-        }
-        contiguous_block_ids_by_request = {
-            request_id: group_concurrent_contiguous(local_block_ids, remote_block_ids)
-            for request_id, (local_block_ids, remote_block_ids) in block_ids_by_request.items()
-        }
         remote_tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         transfer_whole_block = is_circular_kv_cache_spec(spec) or isinstance(
             spec,
             (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
         )
         if transfer_whole_block:
+            ranges = {rid: BlockRanges(*ids) for rid, ids in block_ids_by_request.items()}
             for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
                 local_base_addrs = self.kv_caches_base_addr[local_layer_index]
                 remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
@@ -1215,26 +1206,30 @@ class MooncakePullRecvingThread(threading.Thread):
                             f"{self.layer_names[local_layer_index]!r}, cache {cache_index}: "
                             f"local={local_block_len}, remote={remote_block_len}"
                         )
-                    block_ids_to_transfer = (
-                        contiguous_block_ids_by_request
-                        if local_block_stride == remote_block_stride == local_block_len
-                        else single_block_ids_by_request
-                    )
                     for request_id, _, _ in transfer_entries:
-                        local_block_groups, remote_block_groups = block_ids_to_transfer[request_id]
-                        self._append_block_transfer_addresses(
-                            local_block_groups=local_block_groups,
-                            remote_block_groups=remote_block_groups,
-                            local_base_addr=local_base_addr,
-                            remote_base_addr=remote_base_addr,
-                            local_block_stride=local_block_stride,
-                            remote_block_stride=remote_block_stride,
-                            transfer_len=local_block_len,
-                            src_list=src_list,
-                            dst_list=dst_list,
-                            length_list=length_list,
+                        ranges[request_id].append(
+                            local_base_addr,
+                            remote_base_addr,
+                            local_block_stride,
+                            remote_block_stride,
+                            local_block_len,
+                            src_list,
+                            dst_list,
+                            length_list,
                         )
             return
+
+        single_block_ids_by_request = {
+            request_id: (
+                [[block_id] for block_id in local_block_ids],
+                [[block_id] for block_id in remote_block_ids],
+            )
+            for request_id, (local_block_ids, remote_block_ids) in block_ids_by_request.items()
+        }
+        contiguous_block_ids_by_request = {
+            request_id: group_concurrent_contiguous(local_block_ids, remote_block_ids)
+            for request_id, (local_block_ids, remote_block_ids) in block_ids_by_request.items()
+        }
 
         if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
             raise NotImplementedError(f"Mooncake transfer address calculation does not support {type(spec).__name__}")
