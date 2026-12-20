@@ -29,6 +29,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     PreprocessType,
     _int64_kv_slots,
+    _use_glm_int8_qsfa,
     custom_kv_rmsnorm_rope,
     turboquant_kv_rmsnorm_rope,
 )
@@ -468,6 +469,42 @@ class TestAscendSFAKVQuantSparseAttention(TestBase):
         self.assertEqual(mock_block_quant.call_args.kwargs["dst_type"], torch.int8)
         self.assertEqual(mock_block_quant.call_args.kwargs["row_block_size"], 1)
         self.assertEqual(mock_block_quant.call_args.kwargs["col_block_size"], 128)
+
+    @patch("vllm_ascend.attention.sfa_v1.get_current_hardware_profile")
+    @patch("vllm_ascend.attention.sfa_v1.enable_custom_op")
+    def test_glm_qsfa_gate(self, load, profile):
+        supports = profile.return_value.supports
+        args = (True, "glm_moe_dsa", "int8", 64, 512)
+        for i, value in enumerate((False, "deepseek_v32", "fp8", 0, 256)):
+            self.assertFalse(_use_glm_int8_qsfa(*args[:i], value, *args[i + 1 :]))
+        supports.return_value = False
+        self.assertFalse(_use_glm_int8_qsfa(*args))
+        load.assert_not_called()
+        supports.return_value = True
+        load.return_value = False
+        self.assertFalse(_use_glm_int8_qsfa(*args))
+        load.return_value = True
+        with patch.object(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", create=True):
+            self.assertTrue(_use_glm_int8_qsfa(*args))
+
+    def test_glm_qsfa_dispatch(self):
+        impl = SimpleNamespace(scale=0.125, qk_rope_head_dim=64, use_glm_int8_qsfa=True)
+        q = torch.zeros(6, 32, 576, dtype=torch.bfloat16)
+        kv = torch.zeros(1, 128, 1, 656, dtype=torch.int8)
+        seq = torch.tensor([6], dtype=torch.int32)
+        table = torch.zeros(1, 1, dtype=torch.int32)
+        indices = torch.zeros(6, 1, 2048, dtype=torch.int32)
+        with (
+            patch.object(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", create=True) as op,
+            patch("vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention", create=True) as builtin,
+        ):
+            for cache in (kv, kv[..., :528], kv.float()):
+                BaseDeviceAdaptor._execute_kv_quant_sparse_flash_attention_vllm(
+                    impl, q[..., :512], q[..., 512:], cache, table, indices, seq, seq
+                )
+            op.assert_called_once()
+            self.assertIs(op.call_args.kwargs["key"], kv)
+            self.assertEqual(builtin.call_count, 2)
 
     def test_execute_kv_quant_sparse_flash_attention_vllm(self):
         impl = AscendSFAImpl.__new__(AscendSFAImpl)

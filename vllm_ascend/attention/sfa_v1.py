@@ -47,7 +47,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
@@ -68,6 +68,7 @@ from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
     dispose_layer,
+    enable_custom_op,
     enable_sp,
     get_potential_max_tokens,
     is_mtp_layer,
@@ -344,6 +345,24 @@ def _has_shared_indexer_layers(configs: tuple[Any, ...]) -> bool:
     if indexer_types is None:
         return False
     return any(isinstance(indexer_type, str) and indexer_type.lower() == "shared" for indexer_type in indexer_types)
+
+
+def _use_glm_int8_qsfa(enabled: bool, model_type: str | None, cache_dtype: str, rope_dim: int, rank: int) -> bool:
+    if not enabled:
+        return False
+    if (
+        model_type != "glm_moe_dsa"
+        or cache_dtype != "int8"
+        or rope_dim != 64
+        or rank != 512
+        or not get_current_hardware_profile().supports(HardwareCapability.GLM_DSA_PACKED_INT8_QSFA)
+    ):
+        return False
+    if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm"):
+        logger.warning_once("GLM INT8 QSFA unavailable, retaining the built-in operator.")
+        return False
+    logger.info_once("GLM DSA packed INT8 QSFA enabled for compatible Atlas A3 layers.")
+    return True
 
 
 def _get_config_bool(configs: tuple[Any, ...], attr: str) -> bool:
@@ -882,6 +901,13 @@ class AscendSFAImpl(MLAAttentionImpl):
         # applies only to layers that own an indexer cache.
         self.enable_sparse_sfa_turboquant = ascend_config.enable_sparse_sfa_turboquant
         self.enable_sparse_sfa_c8 = ascend_config.enable_sparse_sfa_c8
+        self.use_glm_int8_qsfa = self.enable_sparse_sfa_c8 and _use_glm_int8_qsfa(
+            ascend_config.enable_glm_int8_qsfa,
+            getattr(hf_text_config, "model_type", None),
+            self.vllm_config.cache_config.cache_dtype,
+            self.qk_rope_head_dim,
+            self.kv_lora_rank,
+        )
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(
                 self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config

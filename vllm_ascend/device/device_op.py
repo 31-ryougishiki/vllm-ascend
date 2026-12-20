@@ -602,7 +602,15 @@ class BaseDeviceAdaptor:
         # .contiguous() pass is needed here.
         query = torch.cat([ql_nope, q_pe], dim=-1)
         qk_rope_head_dim = getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
-        if return_lse or qk_rope_head_dim == 0:
+        use_glm_qsfa = (
+            getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
+            and kv.dtype == torch.int8
+            and kv.shape[-1] == 656
+            and query.dtype == torch.bfloat16
+            and query.shape[-1] == 576
+            and query.shape[-2] in (1, 2, 4, 8, 16, 32, 64, 128)
+        )
+        if return_lse or qk_rope_head_dim == 0 or use_glm_qsfa:
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 query=query,
                 key=kv,
