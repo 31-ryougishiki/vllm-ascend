@@ -84,6 +84,12 @@ class MooncakePullRecvingThread(threading.Thread):
         self.engine = engine
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        extra = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_connector_extra_config", None)
+        extra = extra if isinstance(extra, dict) else {}
+        self._glm_pull_replicas = extra.get("glm_pull_replicas", 0)
+        if type(self._glm_pull_replicas) is not int or self._glm_pull_replicas not in (0, 1, 2, 4):
+            raise ValueError("glm_pull_replicas must be 0, 1, 2 or 4")
+        self._glm_pull_stats = extra.get("glm_pull_stats", False) is True
         self.kv_cache_config = kv_cache_config
         self.kv_cache_specs = kv_cache_specs
         self.layer_name_to_group_index = layer_name_to_group_index
@@ -524,6 +530,31 @@ class MooncakePullRecvingThread(threading.Thread):
         head_index = tp_rank // replication_size
         return head_index, head_index + 1
 
+    def _glm_pull_plan(self, remote: MooncakeTransferMetadataGroups) -> tuple[int, int] | None:
+        """Offset simultaneous D readers, using only equivalent producer replicas."""
+        width = getattr(self, "_glm_pull_replicas", 0)
+        if not width:
+            return None
+        pc = self.vllm_config.parallel_config
+        if (
+            self.model_config.hf_config.model_type != "glm_moe_dsa"
+            or pc.data_parallel_size != 16
+            or self.tp_size != 2
+            or self.pp_size != 1
+            or self.pcp_size != 1
+            or self.dcp_size != 1
+            or remote.pp_size != 2
+            or remote.tp_size != 16
+            or remote.pcp_size != 1
+            or remote.dcp_size != 1
+            or remote.use_kv_pp
+        ):
+            logger.warning_once("GLM Mooncake replica selection disabled for incompatible topology")
+            return None
+        # Use the global DP rank. A local DP rank repeats across D nodes.
+        # The two TP workers read opposite halves of the producer TP group.
+        return (pc.data_parallel_rank + 8 * self.tp_rank) % 16, width
+
     def _handle_requests(
         self,
         remote_engine_id: str,
@@ -532,7 +563,10 @@ class MooncakePullRecvingThread(threading.Thread):
         requests: dict[str, ReqMeta],
     ) -> set[str]:
         """Build and execute transfer buckets for one producer engine."""
+        stats = getattr(self, "_glm_pull_stats", False) and self.tp_rank == 0
+        start = time.perf_counter() if stats else 0.0
         remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+        plan = self._glm_pull_plan(remote_metadata) if getattr(self, "_glm_pull_replicas", 0) else None
         tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
         layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
         # Cache block mappings for this producer-engine batch:
@@ -565,6 +599,7 @@ class MooncakePullRecvingThread(threading.Thread):
                     remote_metadata.dcp_size,
                     requests,
                     transfer_block_ids_by_spec,
+                    **({"glm_plan": plan} if plan is not None else {}),
                 )
                 for (remote_pcp_rank, remote_tp_rank), transfer_entries_by_spec in transfer_block_buckets.items():
                     future = self.executor.submit(
@@ -604,6 +639,23 @@ class MooncakePullRecvingThread(threading.Thread):
 
         if submission_error is not None:
             raise submission_error
+        if stats:
+            # One observation per TP pair. Include queue submission and slowest
+            # PP/TP task, not the sum of overlapping task durations.
+            logger.info(
+                "GLM_PULL dp=%d batch=%d prompt=%d local=%d external=%d tasks=%d width=%d failed=%d "
+                "elapsed_ms=%.3f sources=%s",
+                self.vllm_config.parallel_config.data_parallel_rank,
+                len(requests),
+                sum(r.local_num_prompt_tokens for r in requests.values()),
+                sum(r.num_computed_tokens for r in requests.values()),
+                sum(r.num_external_tokens for r in requests.values()),
+                len(future_to_task),
+                plan[1] if plan else 0,
+                len(failed_request_ids),
+                (time.perf_counter() - start) * 1000,
+                ",".join(f"{pp}.{tp}" for pp, _, tp, _ in future_to_task.values()) or "-",
+            )
         return failed_request_ids
 
     def _build_transfer_block_buckets(
@@ -621,6 +673,8 @@ class MooncakePullRecvingThread(threading.Thread):
                 list[tuple[int, list[int], list[int]]],
             ],
         ],
+        *,
+        glm_plan: tuple[int, int] | None = None,
     ) -> tuple[
         dict[tuple[int, int], dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]]],
         dict[tuple[int, int], set[str]],
@@ -641,7 +695,7 @@ class MooncakePullRecvingThread(threading.Thread):
         request_ids_by_remote_rank: dict[tuple[int, int], set[str]] = {}
         for selection_index, (request_id, request_metadata) in enumerate(requests.items()):
             request_block_ids_by_spec = transfer_block_ids_by_spec.setdefault(request_id, {})
-            for local_layer_index, remote_layer_index in layer_pairs:
+            for layer_offset, (local_layer_index, remote_layer_index) in enumerate(layer_pairs):
                 spec_index = self.spec_indices[local_layer_index]
                 spec = self.kv_cache_specs[spec_index]
                 layer_pair = (local_layer_index, remote_layer_index)
@@ -694,6 +748,18 @@ class MooncakePullRecvingThread(threading.Thread):
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
                 for remote_worker_rank, local_block_ids, remote_block_ids in transfer_block_ids:
+                    if (
+                        glm_plan is not None
+                        and isinstance(spec, MLAAttentionSpec)
+                        and len(remote_tp_rank_groups) == 1
+                        and len(remote_tp_rank_groups[0]) == 16
+                        and len(transfer_block_ids) == 1
+                    ):
+                        # Do not alter the spec-level cached mapping. Only change
+                        # this layer's source within its validated replica set.
+                        base, width = glm_plan
+                        stripe = layer_offset * width // len(layer_pairs)
+                        remote_worker_rank = remote_tp_rank_groups[0][(base + selection_index + stripe) % 16]
                     remote_tp_rank, remote_pcp_rank = divmod(
                         remote_worker_rank,
                         remote_pcp_size,

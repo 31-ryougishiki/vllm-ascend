@@ -116,6 +116,7 @@ import argparse
 import asyncio
 import base64
 import functools
+import hashlib
 import heapq
 import ipaddress
 import json
@@ -163,9 +164,30 @@ class InstanceInfo:
     decoder_port: int
     prefiller_cached_tokens: int | None = None
     decoder_released: bool = False
+    prefix_hint: bytes | None = None
 
 
 TAINT_PRIORITY = 1e15
+
+
+def glm_prefix_hint(producer: str, transfer: dict) -> bytes | None:
+    """Routing hint from the first 7/8 of a long prompt's producer block IDs.
+
+    Block numbers can be recycled. This hint never authorizes KV reuse or
+    changes the request. The decoder still validates its own prefix cache.
+    """
+    size = transfer.get("remote_num_prompt_tokens")
+    groups = transfer.get("remote_block_ids")
+    if not isinstance(size, int) or size < 65536 or not isinstance(groups, (list, tuple)) or not groups:
+        return None
+    blocks = groups[0]
+    if not isinstance(blocks, (list, tuple)) or len(blocks) < 16:
+        return None
+    prefix = blocks[: len(blocks) * 7 // 8]
+    if not all(isinstance(i, int) for i in prefix):
+        return None
+    identity = producer, transfer.get("remote_engine_id"), prefix
+    return hashlib.blake2s(json.dumps(identity).encode(), digest_size=16).digest()
 
 
 def extract_cached_tokens(response_json: dict) -> int | None:
@@ -207,6 +229,8 @@ class BackendServer:
     active_tokens: float = 0.0
     active_kv_cache: float = 0.0
     heap_seq: int = 0
+    # Bounded, most recent first. Only populated after a decoder responds.
+    recent_prefixes: list[bytes] = field(default_factory=list)
 
 
 @dataclass
@@ -425,13 +449,35 @@ class SharedProxyScheduler:
         with self._lock:
             return self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
 
-    def pick_decoder(self, load: float) -> dict[str, Any]:
+    def pick_decoder(self, load: float, prefix_hint: bytes | None = None) -> dict[str, Any]:
         with self._lock:
-            return self._pick_server(ServerRole.DECODE, load, active_tokens=True)
+            if prefix_hint is None:
+                return self._pick_server(ServerRole.DECODE, load, active_tokens=True)
+            # Only break load ties. A single shared prefix must not pin all
+            # requests to one decoder, even before the other ranks warm up.
+            pool = self._pool(ServerRole.DECODE)
+            eligible = [(key, entry) for key, entry in pool.servers.items() if key not in pool.tainted]
+            if not eligible:
+                raise RuntimeError("No available decode servers")
+            key, entry = min(
+                eligible,
+                key=lambda item: (item[1].active_tokens, prefix_hint not in item[1].recent_prefixes, item[1].ordinal),
+            )
+            entry.active_tokens += load
+            self._push_heap(ServerRole.DECODE, key)
+            return {"key": key, "host": entry.host, "port": entry.port}
 
-    def release_prefill_kv(self, key: str, load: float) -> None:
+    def release_prefill_kv(
+        self, key: str, load: float, decoder_key: str | None = None, prefix_hint: bytes | None = None
+    ) -> None:
         with self._lock:
             self._release_load(ServerRole.PREFILL, key, load, kv_cache=True)
+            if prefix_hint is not None and decoder_key in self.decoders:
+                hints = self.decoders[decoder_key].recent_prefixes
+                if prefix_hint in hints:
+                    hints.remove(prefix_hint)
+                hints.insert(0, prefix_hint)
+                del hints[4:]
 
     def release_decoder(self, key: str, load: float) -> None:
         with self._lock:
@@ -671,6 +717,8 @@ def cleanup_manager_config(proxy_port: int) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--glm-prefix-affinity", action="store_true", help="Prefer a warm decoder at equal load")
+    parser.add_argument("--glm-token-load", action="store_true", help="Use producer prompt length for decode load")
     parser.add_argument("--host", type=str, default="localhost")
     parser.add_argument("--prefiller-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--prefiller-ports", type=int, nargs="+", default=[8001])
@@ -976,8 +1024,18 @@ async def assign_instances(
     prefiller_cached_tokens = extract_cached_tokens(response_json)
 
     decoder_key = None
+    prefix_hint = None
     try:
-        decoder = await runtime.schedule("pick_decoder", decoder_score)
+        if getattr(args, "glm_token_load", False) is True and isinstance(kv_transfer_params, dict):
+            prompt_tokens = kv_transfer_params.get("remote_num_prompt_tokens")
+            if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+                decoder_score = prompt_tokens
+        if getattr(args, "glm_prefix_affinity", False) is True and isinstance(kv_transfer_params, dict):
+            prefix_hint = glm_prefix_hint(prefiller_key, kv_transfer_params)
+        if prefix_hint is None:
+            decoder = await runtime.schedule("pick_decoder", decoder_score)
+        else:
+            decoder = await runtime.schedule("pick_decoder", decoder_score, prefix_hint)
         decoder_key = decoder["key"]
         prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)
@@ -997,6 +1055,7 @@ async def assign_instances(
         decoder_host=decoder["host"],
         decoder_port=decoder["port"],
         prefiller_cached_tokens=prefiller_cached_tokens,
+        prefix_hint=prefix_hint,
     )
 
 
@@ -1109,8 +1168,10 @@ async def handle_completions_impl(api: str, request: Request):
             async def release_prefill_kv_once() -> None:
                 nonlocal released_kv
                 if not released_kv:
+                    hint = instance_info.prefix_hint
+                    extra = (instance_info.decoder_key, hint) if hint is not None else ()
                     await runtime.schedule(
-                        "release_prefill_kv", instance_info.prefiller_key, instance_info.prefiller_score
+                        "release_prefill_kv", instance_info.prefiller_key, instance_info.prefiller_score, *extra
                     )
                     released_kv = True
 

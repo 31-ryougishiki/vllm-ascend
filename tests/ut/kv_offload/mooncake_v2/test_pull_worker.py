@@ -1920,3 +1920,54 @@ def test_compute_block_ids_across_unequal_block_size_dcp_matrix(
     )
 
     assert result == expected
+
+
+@pytest.mark.parametrize("width", [1, 2, 4])
+def test_glm_replica_plan_and_block_mapping(width):
+    count = 8
+    thread = make_thread(
+        tp_size=2,
+        pp_size=1,
+        kv_cache_specs=[make_sfa_indexer_spec(replication_size=1)],
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm_moe_dsa")),
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=16, data_parallel_rank=0)),
+        _glm_pull_replicas=width,
+        group_indices=[0] * count,
+        spec_indices=[0] * count,
+        layer_block_sizes=[16] * count,
+        block_size_scales=[[1]] * count,
+    )
+    remote = SimpleNamespace(pp_size=2, tp_size=16, dcp_size=1, pcp_size=1, use_kv_pp=False)
+    starts = []
+    for dp in range(16):
+        thread.vllm_config.parallel_config.data_parallel_rank = dp
+        for tp in range(2):
+            thread.tp_rank = tp
+            plan = thread._glm_pull_plan(remote)
+            starts.append(plan[0])
+    assert all(starts.count(i) == 2 for i in range(16))
+    pairs = [(i, i) for i in range(count)]
+    req = make_req_meta(local=([10],), remote=([20, 21],))
+    req.num_computed_tokens = 16
+
+    def bucket(plan, candidates):
+        return thread._build_transfer_block_buckets(
+            remote_metadata=SimpleNamespace(layer_block_sizes=[16] * count, block_size_scales=[[1]] * count),
+            layer_pairs=pairs,
+            tp_rank_groups_by_layer={pair: [candidates] for pair in pairs},
+            remote_pcp_size=1,
+            remote_dcp_size=1,
+            requests={"r": req},
+            transfer_block_ids_by_spec={},
+            glm_plan=plan,
+        )
+
+    for candidates, expected in [(list(range(16)), width), ([3], 1)]:
+        buckets, ids = bucket(plan, candidates)
+        assert len(buckets) == expected
+        assert all(v == {"r"} for v in ids.values())
+        items = [(pair, entries) for data in buckets.values() for pair, entries in data[0].items()]
+        assert sorted(items) == [(pair, [("r", [10], [21])]) for pair in pairs]
+    assert list(bucket(None, list(range(16)))[0]) == [(0, 0)]
+    remote.use_kv_pp = True
+    assert thread._glm_pull_plan(remote) is None

@@ -100,3 +100,24 @@ cache for dynamic weights, adapters, sleep mode or in-place reloads. Restart the
 process after changing weights. For 131072 input, 1024 output and 90% token prefix
 reuse, compare warm runs at the same arrival rate. Count requests meeting both
 TTFT <= 10 s and TPOT <= 20 ms. Track P and D cache hit tokens separately.
+
+## Third round on MooncakeConnectorV2 pull and the example proxy
+
+On D, add `"glm_pull_replicas": 1, "glm_pull_stats": true` inside
+`kv_transfer_config.kv_connector_extra_config`. Use identical settings on all
+decoder ranks. Zero retains the original mapping. One offsets the source by
+global DP rank and local TP rank. Two or four also divide each PP stage's layer
+pairs across that many equivalent sources per request. The path applies only
+to full 16-way MLA replica groups on GLM DSA, P TP16 PP2 to D TP2 DP16,
+without KVPP, PCP or DCP sharding. It does not change source block IDs, payload
+format or total bytes. Extra sessions can increase overhead. Start with one.
+
+Run `python3 pull_stats.py D*.log` over one steady-state interval. Only TP0
+logs the receiving thread's batch elapsed time, including the slowest task.
+Local and external token counts cover pulls only. Fully local hits are absent.
+Do not sum overlapping task times or infer TTFT from pull time.
+
+The example proxy accepts independent `--glm-token-load` and
+`--glm-prefix-affinity` flags. The latter only breaks equal-load ties using a
+bounded history of producer block hints. A hint never bypasses cache validation.
+Do not replace a production proxy merely to change Mooncake replica selection.
