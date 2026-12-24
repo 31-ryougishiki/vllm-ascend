@@ -29,6 +29,7 @@ expected = {
     "ascend_config.py": "8595413ba51a2545589d8900148e228293af73c38f4460e740d66fdf962f7d32",
     "attention/sfa_v1.py": "54357ea7189e849ec0aa62a7c4b6d80fe58f849047e111138be04c2981246aa7",
     "device/device_op.py": "f4392f346816c85f138d7e033a924c6b628ae684cd4fcd7a6d8818518351b5c9",
+    "ops/rotary_embedding.py": "403e1d0c0cac58a82898fa2596b923b60f19392d23560f4609967e4dfc8a411a",
     "device/hardware_profile.py": "024ea110a1da68edd91658596b6e95e6e81230b3189f7abe6cabe460d34bd3d6",
     "distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py": "c4835b608eec85fafc976f4a688e64fd4823598c8f3fb81d38e4e07c98df641d",
 }
@@ -64,6 +65,7 @@ dest = out / "vllm_ascend"
 shutil.copytree(base, dest, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_cann_ops_custom"))
 for rel in (
     "ascend_config.py", "attention/sfa_v1.py", "device/device_op.py", "device/hardware_profile.py",
+    "ops/rotary_embedding.py",
     "distributed/kv_transfer/kv_p2p/mooncake/block_ranges.py",
     "distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py",
 ):

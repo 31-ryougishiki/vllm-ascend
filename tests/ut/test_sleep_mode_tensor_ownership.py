@@ -327,6 +327,10 @@ def test_interleaved_rope_tables_are_owned_non_persistent_buffers() -> None:
     sin_cache = rotary_embedding._sin_cache
     assert cos_cache is not None and sin_cache is not None
 
+    # A strided source can force a full-table copy on each indexed lookup.
+    assert cos_cache.is_contiguous()
+    assert sin_cache.is_contiguous()
+
     # Every MLA/SFA rope lookup reads these through the module globals, so the
     # globals have to alias buffers the level-2 backup can reach.
     assert owner.get_buffer("_rope_derived_cos_cache") is cos_cache
