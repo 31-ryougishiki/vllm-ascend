@@ -414,7 +414,30 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         # Read from the validated AscendConfig singleton instead of bypassing it
         # via additional_config["draft_window_size"] (architecture debt #7).
 
-        self.draft_window_size = get_ascend_config().draft_window_size
+        cfg = get_ascend_config()
+        self.draft_window_size = cfg.draft_window_size
+        self._glm_mtp_loop = cfg.enable_glm_mtp_loop is True
+        self._glm_mtp_top1 = cfg.enable_glm_mtp_top1 is True
+        if self._glm_mtp_loop or self._glm_mtp_top1:
+            vc = self.vllm_config
+            if (
+                self.method != "mtp"
+                or self.use_cuda_graph
+                or self.parallel_drafting
+                or self.uses_mrope
+                or self.use_heterogeneous_vocab
+                or self._enable_probabilistic_draft_probs
+                or lmhead_tp_enable()
+                or vc.model_config.hf_config.model_type != "glm_moe_dsa"
+                or vc.lora_config is not None
+                or vc.parallel_config.tensor_parallel_size != 2
+                or vc.kv_transfer_config is None
+                or vc.kv_transfer_config.kv_role != "kv_consumer"
+            ):
+                raise ValueError(
+                    "GLM MTP optimizations require eager greedy GLM DSA TP2 consumer with standard LM head"
+                )
+            logger.info("GLM MTP loop=%s, TP local top1=%s", self._glm_mtp_loop, self._glm_mtp_top1)
         if self.draft_window_size is not None:
             # Compatibility validation before enabling sliding-window draft
             # attention. model_config may be absent in unit-test harnesses,
@@ -1531,7 +1554,11 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         sample_hidden_states = last_hidden_states[token_indices_to_sample]
 
         draft_probs_step0: torch.Tensor | None = None
-        if getattr(self, "use_dflash2_selector", False):
+        local_top1 = getattr(self, "_glm_mtp_top1", False) is True
+        fast_loop = getattr(self, "_glm_mtp_loop", False) is True
+        if local_top1:
+            draft_token_ids = self.model.glm_draft_top1(sample_hidden_states)
+        elif getattr(self, "use_dflash2_selector", False):
             # DFlash2 always drafts greedily (probabilistic is rejected in
             # its __init__), so draft_probs_step0 is always None here.
             draft_token_ids, draft_probs_step0 = self.compute_draft_token_ids(sample_hidden_states, sampling_metadata)
@@ -1651,17 +1678,31 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             batch_size = draft_token_ids.shape[0]
 
         # Generate the remaining draft tokens.
-        draft_token_ids_tensor = torch.zeros(
-            (self.num_speculative_tokens, *draft_token_ids.shape), dtype=draft_token_ids.dtype, device=self.device
-        )
-        draft_token_ids_tensor[0] = draft_token_ids
+        if fast_loop:
+            # Each greedy step yields fresh token IDs. Stack once after the loop
+            # instead of zeroing a temporary buffer and copying every row.
+            draft_steps = [draft_token_ids]
+        else:
+            draft_token_ids_tensor = torch.zeros(
+                (self.num_speculative_tokens, *draft_token_ids.shape), dtype=draft_token_ids.dtype, device=self.device
+            )
+            draft_token_ids_tensor[0] = draft_token_ids
         draft_probs_list = [draft_probs_step0] if draft_probs_step0 is not None else None
         if self.uses_mrope:
             positions = self.mrope_positions[:, token_indices_to_sample]
         else:
             positions = self.positions[token_indices_to_sample]
-        hidden_states = hidden_states[token_indices_to_sample]
+        if fast_loop and hidden_states is last_hidden_states:
+            hidden_states = sample_hidden_states
+        else:
+            hidden_states = hidden_states[token_indices_to_sample]
         token_indices_to_sample = self.arange[:batch_size]
+        step_positions = None
+        if fast_loop and not getattr(self, "constant_draft_positions", False):
+            # Use the original positions for every offset, including after overflow.
+            offsets = self.arange[1 : self.num_speculative_tokens].to(positions.dtype)
+            expanded = positions.unsqueeze(0) + offsets.unsqueeze(1)
+            step_positions = torch.where(expanded >= self.vllm_config.model_config.max_model_len, 0, expanded)
 
         input_batch_size = num_input_tokens if (self.method == "mtp" or self.use_cuda_graph) else batch_size
 
@@ -1678,8 +1719,8 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             # Update the inputs.
             # cast to int32 is crucial when eagle model is compiled.
             # tensor.argmax() returns int64 by default.
-            input_ids = draft_token_ids_tensor[draft_index]
-            if not getattr(self, "constant_draft_positions", False):
+            input_ids = draft_steps[-1] if fast_loop else draft_token_ids_tensor[draft_index]
+            if step_positions is None and not getattr(self, "constant_draft_positions", False):
                 positions += 1
 
             # NOTE(woosuk): We should handle the case where the draft model
@@ -1688,7 +1729,9 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             # but adjust the position ids and slot mappings to avoid the
             # out-of-range access during the model execution. The draft tokens
             # generated with this adjustment should be ignored.
-            if self.uses_mrope:
+            if step_positions is not None:
+                clamped_positions = step_positions[draft_index]
+            elif self.uses_mrope:
                 exceeds_max_model_len = positions[0] >= self.vllm_config.model_config.max_model_len
                 # Mask out the position ids that exceed the max model length.
                 # Otherwise, we may get out-of-range error in RoPE.
@@ -1753,17 +1796,26 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     (0, max_num_reqs_across_dp - num_indices),
                 )
 
-            sample_hidden_states = last_hidden_states[token_indices_to_sample]
+            # Only subsequent steps use the contiguous [0, batch_size) rows.
+            sample_hidden_states = (
+                last_hidden_states[:batch_size] if fast_loop else last_hidden_states[token_indices_to_sample]
+            )
             draft_probs_step: torch.Tensor | None = None
-            logits = self.model.compute_logits(sample_hidden_states)
-            if lmhead_tp_enable() and num_indices < logits.shape[0]:
-                logits = logits[:num_indices]
-                token_indices_to_sample = token_indices_to_sample[:num_indices]
-            draft_token_ids, draft_probs_step = self._sample_draft_from_logits(logits, sampling_metadata)
+            if local_top1:
+                draft_token_ids = self.model.glm_draft_top1(sample_hidden_states)
+            else:
+                logits = self.model.compute_logits(sample_hidden_states)
+                if lmhead_tp_enable() and num_indices < logits.shape[0]:
+                    logits = logits[:num_indices]
+                    token_indices_to_sample = token_indices_to_sample[:num_indices]
+                draft_token_ids, draft_probs_step = self._sample_draft_from_logits(logits, sampling_metadata)
 
             # TODO(wenlong): get more than one token for tree attention
             hidden_states = hidden_states[:batch_size]
-            draft_token_ids_tensor[draft_index + 1] = draft_token_ids
+            if fast_loop:
+                draft_steps.append(draft_token_ids)
+            else:
+                draft_token_ids_tensor[draft_index + 1] = draft_token_ids
             if draft_probs_list is not None:
                 if draft_probs_step is not None:
                     draft_probs_list.append(draft_probs_step)
@@ -1771,6 +1823,8 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     draft_probs_list = None
 
         # [batch_size, num_speculative_tokens]
+        if fast_loop:
+            draft_token_ids_tensor = torch.stack(draft_steps)
         draft_token_ids = draft_token_ids_tensor.swapaxes(0, 1)
         if draft_probs_list is not None:
             self._last_draft_probs = torch.stack(draft_probs_list, dim=1).contiguous()

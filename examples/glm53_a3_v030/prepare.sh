@@ -26,6 +26,10 @@ for pkg in ("vllm", "vllm-ascend"):
 base = Path(util.find_spec("vllm_ascend").origin).resolve().parent
 # setup.py can emit 0.0.0 for an untagged Docker COPY. Verify the actual sources.
 expected = {
+    "attention/context_parallel/sfa_cp.py": "b67f8565aecb5af5af5c60ea46e2d45b86a0ae2736e1c305ad377e9f9ce24103",
+    "attention/indexer.py": "dec8fd8059a4665327dcc984b11cd55aa178eecc22524377e997737f5b69598e",
+    "models/deepseek_mtp.py": "13385f8e37becd56bd5a65679dae1b5f3c7a0d7513c04306b4f196e08c2ba130",
+    "spec_decode/llm_base_proposer.py": "b4925648562de8cffd7bf678bf695d512c184d70484b949c42a40897793b8b07",
     "ascend_config.py": "8595413ba51a2545589d8900148e228293af73c38f4460e740d66fdf962f7d32",
     "attention/sfa_v1.py": "54357ea7189e849ec0aa62a7c4b6d80fe58f849047e111138be04c2981246aa7",
     "device/device_op.py": "f4392f346816c85f138d7e033a924c6b628ae684cd4fcd7a6d8818518351b5c9",
@@ -63,6 +67,10 @@ dest = out / "vllm_ascend"
 # Preserve the image-specific Python extension, shared libraries and build info.
 shutil.copytree(base, dest, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_cann_ops_custom"))
 for rel in (
+    "attention/context_parallel/sfa_cp.py",
+    "attention/indexer.py",
+    "models/deepseek_mtp.py",
+    "spec_decode/llm_base_proposer.py",
     "ascend_config.py", "attention/sfa_v1.py", "device/device_op.py", "device/hardware_profile.py",
     "distributed/kv_transfer/kv_p2p/mooncake/block_ranges.py",
     "distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py",
@@ -88,7 +96,8 @@ import vllm_ascend
 from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.device.device_config import get_ascend_device_type
 assert Path(vllm_ascend.__file__).resolve().parent == Path(sys.argv[1]).resolve() / "vllm_ascend"
-assert "enable_glm_int8_qsfa" in AscendConfig.__dataclass_fields__
+assert {"enable_glm_int8_qsfa", "enable_glm_index_overlap", "glm_o_proj_cache_stride",
+        "enable_glm_mtp_loop", "enable_glm_mtp_top1"} <= AscendConfig.__dataclass_fields__.keys()
 assert get_ascend_device_type().name == "A3"
 print(vllm_ascend.__file__)
 PY

@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -16,6 +17,7 @@ from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: igno
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     DCPImplMixin,
@@ -630,9 +632,48 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
         super().__init__(*args, **kwargs)
         self.local_num_heads = self.num_heads * self.tp_size
         self.enable_dsa_cp_full_o_proj = enable_dsa_cp_full_o_proj()
+        self._glm_o_proj_ready = False
+        self._glm_cache_o_proj = self._can_cache_glm_o_proj(get_ascend_config().glm_o_proj_cache_stride)
+        if self._glm_cache_o_proj:
+            # The normal pool is shared across layers. Never skip an all-gather
+            # unless this layer owns the backing storage of every gathered part.
+            self.o_proj_full_pools = {}
+            logger.info_once("GLM DSA-CP full O projection cache active on selected layers")
         self._initialize_o_proj_weight_switch(WeightSwitchConfig.from_group(get_tp_group()))
 
+    def _can_cache_glm_o_proj(self, stride: int) -> bool:
+        if not isinstance(stride, int) or not stride or not self.enable_dsa_cp_full_o_proj or self.tp_size <= 1:
+            return False
+        vc = self.vllm_config
+        match = re.search(r"(?:^|\.)layers\.(\d+)\.", self.layer_name or "")
+        return (
+            match is not None
+            and int(match[1]) % stride == 0
+            and not self._is_mtp_layer
+            and vc.model_config.hf_config.model_type == "glm_moe_dsa"
+            and vc.model_config.enforce_eager
+            and not vc.model_config.enable_sleep_mode
+            and vc.kv_transfer_config is not None
+            and vc.kv_transfer_config.kv_role == "kv_producer"
+            and not self.rl_weight_update_enabled
+            and vc.lora_config is None
+        )
+
+    def _all_gather_o_proj_full_weight(self) -> None:
+        if getattr(self, "_glm_o_proj_ready", False):
+            return
+        super()._all_gather_o_proj_full_weight()
+        if getattr(self, "_glm_cache_o_proj", False):
+            # Pay the wait once, on the first full-weight forward. The normal
+            # switch context still restores the local shards after every use.
+            self._get_o_proj_weight_switch_method().wait_weight_all_gather(self._get_o_proj_weight_switch_state())
+            self._glm_o_proj_ready = True
+
     def process_weights_after_loading(self, act_dtype: torch.dtype):
+        if getattr(self, "_glm_cache_o_proj", False):
+            self._glm_o_proj_ready = False
+            self.o_proj_full_pools.clear()
+            self._initialize_o_proj_weight_switch(self.o_proj_weight_switch_config)
         result = super().process_weights_after_loading(act_dtype)
         if self.enable_dsa_cp_full_o_proj:
             self._enable_o_proj_full_weight_switch()

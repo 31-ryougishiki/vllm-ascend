@@ -54,6 +54,17 @@ class AscendDeepSeekMTP(DeepSeekMTP):
             hidden_states = self.rot(hidden_states)
         return super().forward(input_ids, positions, hidden_states, intermediate_tensors, inputs_embeds, spec_step_idx)
 
+    def glm_draft_top1(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Match compute_logits(spec_step_idx=0), but reduce only TP winners."""
+        from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+
+        predictor = self.model
+        shared = predictor.layers[str(predictor.mtp_start_layer_idx)].shared_head
+        head = shared.head
+        if getattr(head, "parallel_mode", None) != VocabParallelMode.STANDARD or head.tp_size != 2:
+            raise ValueError("enable_glm_mtp_top1 requires a standard TP2 MTP vocabulary head")
+        return predictor.logits_processor.get_top_tokens(head, shared(hidden_states))
+
     def _maybe_set_own_lm_head(self, loaded_weights: set[str]) -> None:
         """Expose a checkpoint-provided MTP head to the runner.
 

@@ -576,6 +576,10 @@ class AscendConfig:
     enable_kv_nz: bool = False
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     enable_dsa_cp: bool = False
+    enable_glm_index_overlap: bool = False
+    glm_o_proj_cache_stride: int = 0
+    enable_glm_mtp_loop: bool = False
+    enable_glm_mtp_top1: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
@@ -780,6 +784,8 @@ class AscendConfig:
                 "Qwen3.5 family). Disabling."
             )
 
+        if self.glm_o_proj_cache_stride < 0:
+            raise ValueError("glm_o_proj_cache_stride must be non-negative")
         if self.enable_dsa_cp:
             tp_size = vc.parallel_config.tensor_parallel_size
             if tp_size > 1:

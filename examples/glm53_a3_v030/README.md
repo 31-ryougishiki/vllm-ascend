@@ -81,3 +81,22 @@ Use real workloads for MTP selection. The score script checks 131072 inputs and
 1024 outputs per request and counts simultaneous TTFT <= 10 s and TPOT <= 20 ms
 passes per benchmark second. Keep failures in the denominator. Report percentiles,
 actual hits, per-rank KV pressure, preemptions and correctness alongside goodput.
+
+## Second round on the existing A3 runtime
+
+Keep the original QSFA choice and all serving settings for the control.
+These options are independent entries in the existing additional-config JSON.
+They default to off and need no further C++ or operator changes after 92b90a06b.
+
+| Side | Option | First trial | What to check |
+| --- | --- | --- | --- |
+| D | enable_glm_mtp_top1 | true | Standard TP2 vocabulary shards, greedy eager MTP only. Check TP gather payload, draft acceptance and TPOT. |
+| D | enable_glm_mtp_loop | true | Compare IDs, position boundaries and draft time. Keeps padded model input size unchanged. |
+| P | enable_glm_index_overlap | true | Eager DSA-CP. Compare indexer waits and TTFT with identical cache hits. |
+| P | glm_o_proj_cache_stride | 4 | Static eager producer. Cache layers 0, 4, 8, ... and check remaining KV blocks before trying 2 or 1. Use 0 to disable. |
+
+Keep flags identical on every worker in the same role. Do not use the O projection
+cache for dynamic weights, adapters, sleep mode or in-place reloads. Restart the
+process after changing weights. For 131072 input, 1024 output and 90% token prefix
+reuse, compare warm runs at the same arrival rate. Count requests meeting both
+TTFT <= 10 s and TPOT <= 20 ms. Track P and D cache hit tokens separately.

@@ -8,6 +8,7 @@ import torch_npu
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_tp_group
+from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -216,6 +217,19 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._pcp_active = parallel_config.prefill_context_parallel_size > 1
         self._is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(get_current_vllm_config())
         self._dsa_cp_active = enable_dsa_cp()
+        vc = get_current_vllm_config()
+        self._glm_index_overlap = (
+            get_ascend_config().enable_glm_index_overlap is True
+            and self._dsa_cp_active
+            and not self._pcp_active
+            and model_type == "glm_moe_dsa"
+            and vc.model_config.enforce_eager
+            and vc.kv_transfer_config is not None
+            and vc.kv_transfer_config.kv_role == "kv_producer"
+        )
+
+        if self._glm_index_overlap:
+            logger.info_once("GLM DSA-CP indexer overlap active")
 
         # The LI C8 Hadamard matrices are created while the sleep-mode weights
         # mem-pool is active and are read by every forward, so they must survive
@@ -357,6 +371,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         k_li: torch.Tensor,
         k_li_scale: torch.Tensor | None,
         indexer_metadata: AscendSFAIndexerMetadata,
+        pending: list[torch.distributed.Work] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """Parallel-layout transforms applied to the k path output between
         ``forward_k`` and the cache write. Identity in the base layout; PCP
@@ -392,10 +407,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             if self.enable_sparse_li_quant:
                 assert k_li_scale is not None
                 k_li_scale, scale_handle = all_gather_async(k_li_scale, get_tp_group(), async_op=True)
-            if k_handle is not None:
-                k_handle.wait()
-            if scale_handle is not None:
-                scale_handle.wait()
+            for handle in (k_handle, scale_handle):
+                if handle is not None:
+                    if pending is None:
+                        handle.wait()
+                    else:
+                        pending.append(handle)
         return k_li, k_li_scale, slot_mapping
 
     def forward(
@@ -425,8 +442,15 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             # the TP cache gathers after Q to avoid concurrent cross-group AIV
             # collectives during graph replay. wait() adds a stream dependency.
             attn_q_gather_handle.wait()
-        k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
-        self.write_cache(k_li, k_li_scale, slot_mapping)
+        pending = None
+        if compute_topk and getattr(self, "_glm_index_overlap", False):
+            # Q projection, RoPE and quantization are independent of the
+            # gathered K. Preserve collective launch order and delay only waits.
+            pending = []
+            k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata, pending)
+        else:
+            k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
+            self.write_cache(k_li, k_li_scale, slot_mapping)
         if not compute_topk:
             return None
 
@@ -490,6 +514,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.enable_sparse_li_quant:
             q_li_shape_ori = q_li.shape
             q_li, q_li_scale = self._quantize_li_tensor(q_li)
+
+        if pending is not None:
+            for handle in pending:
+                handle.wait()
+            self.write_cache(k_li, k_li_scale, slot_mapping)
 
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
