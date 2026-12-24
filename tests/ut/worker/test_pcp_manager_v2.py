@@ -138,6 +138,79 @@ def test_pcp_balanced_prefill_layout(pcp, lengths):
 
 
 @pytest.mark.parametrize(
+    "lengths,computed,topk,capacity,rows",
+    [
+        ([8192, 8192], [0, 0], 2048, 2, 4),
+        ([16384, 16384], [1024, 1024], 2048, 2, 4),
+        ([8192], [0], 2048, 2, 4),
+        ([4096, 8192], [0, 1024], 2048, 4, 8),
+        ([4096, 4096], [0, 2048], 2048, 3, 6),
+        ([8192, 512], [0, 0], 1024, 3, 6),
+        ([8192] * 3, [0] * 3, 2048, 6, 12),
+        ([8192] * 5, [0] * 5, 2048, 8, 16),
+    ],
+)
+def test_pcp_balanced_prefill_regions(lengths, computed, topk, capacity, rows):
+    manager = AscendPCPManager(16, 0, torch.device("cpu"), max_num_reqs=capacity)
+    manager.set_runner_state(MagicMock(), KVCacheConfig(0, [], []), MagicMock(), capped_attention_split=topk)
+    counts = np.array(lengths, dtype=np.int32)
+    prefills: np.ndarray = np.ones(len(lengths), dtype=np.bool_)
+    starts = np.cumsum([0, *lengths])
+    peak = manager.get_num_tokens_for_dispatch(counts, prefills)
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        segments, sizes = manager._build_batch_layout(counts, np.array(computed), prefills, starts)
+    assert sizes == [peak] * 16
+    assert all(len(parts) == rows for parts in segments)
+    positions = np.arange(sum(lengths)) - np.repeat(starts[:-1] - computed, counts) + 1
+    for cost in (positions, np.minimum(positions, topk)):
+        work = [sum(cost[part.global_batch_slice].sum() for part in parts) for parts in segments]
+        assert min(work) == max(work)
+    gathered = manager._padded_gather_idx
+    expected = torch.arange(sum(lengths))
+    torch.testing.assert_close(gathered[manager._gathered_kv_write_mask].sort().values, expected)
+    torch.testing.assert_close(gathered[manager._hidden_restore_idx], expected)
+
+
+@pytest.mark.parametrize(
+    "lengths,computed,capacity", [([8216], [0], 2), ([8193, 8193], [63, 63], 2), ([8192, 24], [0, 0], 3)]
+)
+def test_pcp_balanced_prefill_uneven_dispatch(lengths, computed, capacity):
+    manager = AscendPCPManager(16, 0, torch.device("cpu"), max_num_reqs=capacity)
+    manager.set_runner_state(MagicMock(), KVCacheConfig(0, [], []), MagicMock(), capped_attention_split=2048)
+    counts = np.array(lengths, dtype=np.int32)
+    prefills: np.ndarray = np.ones(len(lengths), dtype=np.bool_)
+    args = (counts, np.array(computed), prefills, np.cumsum([0, *lengths]))
+    before = [sum(n for _, _, n in manager._iter_rank_chunks(r, counts, prefills)) for r in range(16)]
+    peak = manager.get_num_tokens_for_dispatch(counts, prefills)
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        with pytest.raises(ValueError, match="padded token count"):
+            manager._build_batch_layout(*args, padded_num_tokens=peak - 1)
+        assert manager._region_chunks is None
+        segments, sizes = manager._build_batch_layout(*args, padded_num_tokens=peak + 8)
+    assert sizes == before
+    assert manager._region_chunks is None
+    assert max(len(parts) for parts in segments) == 2 * capacity
+    assert all(part.num_tokens > 0 for parts in segments for part in parts)
+    gathered = manager._padded_gather_idx
+    expected = torch.arange(sum(lengths))
+    torch.testing.assert_close(gathered[manager._gathered_kv_write_mask].sort().values, expected)
+    torch.testing.assert_close(gathered[manager._hidden_restore_idx], expected)
+
+
+def test_pcp_balanced_prefill_capacity_and_saturation():
+    manager = AscendPCPManager(16, 0, torch.device("cpu"), max_num_reqs=1)
+    manager.set_runner_state(MagicMock(), KVCacheConfig(0, [], []), MagicMock(), capped_attention_split=2048)
+    assert not manager._plan_prefill_regions(np.array([8192]), np.array([0]), np.array([True]))
+    assert not manager._plan_prefill_regions(np.array([8192, 8192]), np.array([2048, 4096]), np.ones(2, dtype=bool))
+    assert not manager._plan_prefill_regions(np.array([8192, 1]), np.array([0, 0]), np.array([True, False]))
+
+    # With room to split just one row, breaking a near-complementary pair raises the peak.
+    manager = AscendPCPManager(16, 0, torch.device("cpu"), max_num_reqs=3)
+    manager.set_runner_state(MagicMock(), KVCacheConfig(0, [], []), MagicMock(), capped_attention_split=2048)
+    assert not manager._plan_prefill_regions(np.array([4096, 4108]), np.array([0, 0]), np.ones(2, dtype=bool))
+
+
+@pytest.mark.parametrize(
     "lengths,prefills,dcp",
     [([4108], [True], 1), ([4108, 1023], [True, True], 1), ([1, 4108], [False, True], 1), ([4108] * 2, [True] * 2, 2)],
 )

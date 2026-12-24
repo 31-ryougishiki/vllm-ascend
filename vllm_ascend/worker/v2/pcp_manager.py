@@ -121,7 +121,9 @@ class AscendPCPManager(PCPManager):
 
     vllm_config: VllmConfig
     kv_cache_config: KVCacheConfig | None = None
-    _balance_prefills: bool = False
+    _prefill_topk: int = 0
+    # Valid only while upstream constructs the gather and restore maps.
+    _region_chunks: list[list[tuple[int, int, int]]] | None = None
     _hidden_restore_idx: torch.Tensor | None
     _global_batch_slot_mappings: torch.Tensor | None
     _gathered_kv_slot_mappings: torch.Tensor | None
@@ -221,7 +223,9 @@ class AscendPCPManager(PCPManager):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
-        self._balance_prefills = bool(capped_attention_split) and self.pcp_world_size > 1 and self.dcp_world_size == 1
+        self._prefill_topk = (
+            (capped_attention_split or 0) if self.pcp_world_size > 1 and self.dcp_world_size == 1 else 0
+        )
 
     def set_speculator(self, speculator: "DraftModelSpeculator") -> None:
         """Only target-dependent AR drafts consume the local prefill batch."""
@@ -284,7 +288,11 @@ class AscendPCPManager(PCPManager):
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
-        if self._balance_prefills and len(num_scheduled_tokens) > 1 and is_prefilling.all():
+        if self._region_chunks is not None:
+            yield from self._region_chunks[rank]
+            return
+
+        if self._prefill_topk and len(num_scheduled_tokens) > 1 and is_prefilling.all():
             lengths = num_scheduled_tokens.tolist()
             # At (2P)^2 tokens even the last ceil-divided chunk is nonempty.
             if min(lengths) >= (2 * self.pcp_world_size) ** 2:
@@ -411,8 +419,139 @@ class AscendPCPManager(PCPManager):
             and global_batch.num_draft_tokens == 0
         )
 
-    def _build_batch_layout(self, *args, **kwargs):
-        segments, counts = super()._build_batch_layout(*args, **kwargs)
+    def _split_prefill_regions(
+        self, chunks: list[tuple[int, int, int]], lengths: list[int], regions: dict[int, tuple[int, bool]]
+    ) -> Iterator[tuple[int, int, int]]:
+        size = self.pcp_world_size
+        for idx, offset, width in chunks:
+            if idx not in regions:
+                yield idx, offset, width
+                continue
+            # All planned rows have P full heads followed by P (possibly truncated) tails.
+            # The head identifies the original owner even for rotated or reversed pairs.
+            if offset >= size * width:
+                continue
+            owner = offset // width
+            cut, paired = regions[idx]
+            length = lengths[idx]
+            if paired:
+                # Adjacent requests use complementary owners in each region.
+                left = cut // size
+                right = 2 * width - left
+                yield idx, owner * left, left
+                start = cut + (size - 1 - owner) * right
+                yield idx, start, min(right, length - start)
+            else:
+                # Mirror each region independently. The original short tail stays on
+                # owner zero, so every rank retains exactly its dispatch token count.
+                left = cut // (2 * size)
+                right = width - left
+                mirror = 2 * size - 1 - owner
+                yield idx, owner * left, left
+                yield idx, mirror * left, left
+                yield idx, cut + owner * right, right
+                start = cut + mirror * right
+                yield idx, start, min(right, length - start)
+
+    def _capped_work(self, chunks: list[tuple[int, int, int]], computed: list[int]) -> int:
+        """Sum min(position + 1, topk) using an arithmetic series per segment."""
+        topk = self._prefill_topk
+        work = 0
+        for idx, offset, width in chunks:
+            remaining = topk - computed[idx] - offset
+            rising = min(width, max(0, remaining))
+            work += width * topk - rising * (2 * remaining - rising - 1) // 2
+        return work
+
+    def _plan_prefill_regions(
+        self, num_scheduled_tokens: np.ndarray, num_computed_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> list[list[tuple[int, int, int]]] | None:
+        """Split the rising and capped portions without changing dispatch or KV ownership semantics."""
+        if not self._prefill_topk or not is_prefilling.all():
+            return None
+        size = self.pcp_world_size
+        chunks = 2 * size
+        lengths = num_scheduled_tokens.tolist()
+        computed = num_computed_tokens.tolist()
+        count = len(lengths)
+        if not count or max(lengths) < chunks**2:
+            return None
+
+        # Only adjacent reversed pairs in _balanced_prefill_chunks are complementary.
+        # A short sibling disables rotation, and an even PCP group rotates a final triple.
+        paired_end = count if count % 2 == 0 else max(0, count - (3 if size % 2 == 0 else 1))
+        if min(lengths) < chunks**2:
+            paired_end = 0
+        spare = (self._max_num_local_reqs or 0) - 2 * count
+        regions: dict[int, tuple[int, bool]] = {}
+        for idx, length in enumerate(lengths):
+            # Align the boundary to the nearest 2P so every rank receives the same
+            # number of rising queries. Leave short and already saturated rows alone.
+            cut = (self._prefill_topk - computed[idx] + size) // chunks * chunks
+            if length < chunks**2 or cut < chunks or length < 2 * cut:
+                continue
+            mate = idx ^ 1
+            paired = idx < paired_end and lengths[mate] == length and computed[mate] == computed[idx]
+            width = (length + chunks - 1) // chunks
+            excess = chunks * width - length
+            # Keep all segments long enough for prefill kernels, including the
+            # last region's ceil-division remainder.
+            factor = 2 if paired else 1
+            if min(factor * (cut // chunks), factor * (width - cut // chunks) - excess) < size:
+                continue
+            if paired:
+                # The base pair already mirrors the two regions near 2 * topk.
+                if length <= 2 * cut + chunks:
+                    continue
+            elif spare >= 2:
+                spare -= 2
+            else:
+                continue
+            regions[idx] = (cut, paired)
+        if not regions:
+            return None
+
+        # Partial splits can destroy complementary work in heterogeneous batches.
+        # Aligned, fully split rows already achieve the mean. Otherwise compare
+        # the two peaks once and reuse the winning chunks during layout.
+        exact = len(regions) == count and all(
+            length % chunks == 0 and regions[idx][0] == self._prefill_topk - computed[idx]
+            for idx, length in enumerate(lengths)
+        )
+        original_peak = candidate_peak = 0
+        plan = []
+        for rank in range(size):
+            original = list(self._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling))
+            candidate = list(self._split_prefill_regions(original, lengths, regions))
+            plan.append(candidate)
+            if not exact:
+                original_peak = max(original_peak, self._capped_work(original, computed))
+                candidate_peak = max(candidate_peak, self._capped_work(candidate, computed))
+        if not exact and candidate_peak >= original_peak:
+            return None
+        return plan
+
+    def _build_batch_layout(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        padded_num_tokens: int | None = None,
+    ):
+        # Dispatch does not receive prefix lengths. Both splits preserve its per-rank
+        # sizes, so only layout needs the actual prefix and the local row capacity.
+        self._region_chunks = self._plan_prefill_regions(num_scheduled_tokens, num_computed_tokens, is_prefilling)
+        try:
+            segments, counts = super()._build_batch_layout(
+                num_scheduled_tokens,
+                num_computed_tokens,
+                is_prefilling,
+                query_start_loc_np,
+                padded_num_tokens=padded_num_tokens,
+            )
+        finally:
+            self._region_chunks = None
         self._segments_by_rank = segments
         return segments, counts
 
