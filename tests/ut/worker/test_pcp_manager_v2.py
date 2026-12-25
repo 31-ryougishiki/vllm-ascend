@@ -140,6 +140,10 @@ def test_pcp_balanced_prefill_layout(pcp, lengths):
 @pytest.mark.parametrize(
     "lengths,computed,topk,capacity,rows",
     [
+        ([3072], [0], 2048, 2, 4),
+        ([3072, 3072], [0, 0], 2048, 2, 4),
+        ([3072, 5120], [0, 0], 2048, 4, 8),
+        ([2560, 8192], [512, 117888], 2048, 3, 6),
         ([8192, 8192], [0, 0], 2048, 2, 4),
         ([16384, 16384], [1024, 1024], 2048, 2, 4),
         ([8192], [0], 2048, 2, 4),
@@ -172,7 +176,8 @@ def test_pcp_balanced_prefill_regions(lengths, computed, topk, capacity, rows):
 
 
 @pytest.mark.parametrize(
-    "lengths,computed,capacity", [([8216], [0], 2), ([8193, 8193], [63, 63], 2), ([8192, 24], [0, 0], 3)]
+    "lengths,computed,capacity",
+    [([3090], [0], 2), ([8216], [0], 2), ([8193, 8193], [63, 63], 2), ([8192, 24], [0, 0], 3)],
 )
 def test_pcp_balanced_prefill_uneven_dispatch(lengths, computed, capacity):
     manager = AscendPCPManager(16, 0, torch.device("cpu"), max_num_reqs=capacity)
@@ -208,6 +213,24 @@ def test_pcp_balanced_prefill_capacity_and_saturation():
     manager = AscendPCPManager(16, 0, torch.device("cpu"), max_num_reqs=3)
     manager.set_runner_state(MagicMock(), KVCacheConfig(0, [], []), MagicMock(), capped_attention_split=2048)
     assert not manager._plan_prefill_regions(np.array([4096, 4108]), np.array([0, 0]), np.ones(2, dtype=bool))
+
+    # A short capped region must not displace an existing split when only two rows remain.
+    plan = manager._plan_prefill_regions(np.array([3072, 5120]), np.array([0, 0]), np.ones(2, dtype=bool))
+    assert plan is not None
+    assert all(sum(idx == 1 for idx, _, _ in rank) == 4 for rank in plan)
+    assert not manager._plan_prefill_regions(np.array([6656, 13184]), np.array([58880, 117888]), np.ones(2, dtype=bool))
+
+
+def test_pcp_balanced_prefill_keeps_complementary_short_tails():
+    manager = AscendPCPManager(16, 0, torch.device("cpu"), max_num_reqs=8)
+    manager.set_runner_state(MagicMock(), KVCacheConfig(0, [], []), MagicMock(), capped_attention_split=2048)
+    # The truncated 2920-token request cannot split. Its 3072-token peer can,
+    # but doing so raises peak work even though there is room for extra rows.
+    lengths = np.array([2920, 3072, 4096, 8192])
+    plan = manager._plan_prefill_regions(lengths, np.zeros_like(lengths), np.ones(4, dtype=bool))
+    assert plan is not None
+    for rank in plan:
+        assert [sum(idx == i for idx, _, _ in rank) for i in range(4)] == [2, 2, 4, 4]
 
 
 @pytest.mark.parametrize(

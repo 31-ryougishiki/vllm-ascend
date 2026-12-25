@@ -474,7 +474,7 @@ class AscendPCPManager(PCPManager):
         lengths = num_scheduled_tokens.tolist()
         computed = num_computed_tokens.tolist()
         count = len(lengths)
-        if not count or max(lengths) < chunks**2:
+        if not count or min(computed) >= self._prefill_topk or max(lengths) < chunks**2:
             return None
 
         # Only adjacent reversed pairs in _balanced_prefill_chunks are complementary.
@@ -484,11 +484,12 @@ class AscendPCPManager(PCPManager):
             paired_end = 0
         spare = (self._max_num_local_reqs or 0) - 2 * count
         regions: dict[int, tuple[int, bool]] = {}
+        short_tails: dict[int, tuple[int, bool]] = {}
         for idx, length in enumerate(lengths):
             # Align the boundary to the nearest 2P so every rank receives the same
             # number of rising queries. Leave short and already saturated rows alone.
             cut = (self._prefill_topk - computed[idx] + size) // chunks * chunks
-            if length < chunks**2 or cut < chunks or length < 2 * cut:
+            if length < chunks**2 or cut < chunks or cut >= length:
                 continue
             mate = idx ^ 1
             paired = idx < paired_end and lengths[mate] == length and computed[mate] == computed[idx]
@@ -499,37 +500,48 @@ class AscendPCPManager(PCPManager):
             factor = 2 if paired else 1
             if min(factor * (cut // chunks), factor * (width - cut // chunks) - excess) < size:
                 continue
-            if paired:
-                # The base pair already mirrors the two regions near 2 * topk.
-                if length <= 2 * cut + chunks:
-                    continue
-            elif spare >= 2:
-                spare -= 2
-            else:
+            if paired and abs(length - 2 * cut) <= chunks:
+                # The base pair already mirrors the two regions near twice the cut.
                 continue
+            if length < 2 * cut:
+                # A shorter capped region can still be mirrored. Allocate its
+                # extra rows only after preserving the existing longer splits.
+                short_tails[idx] = (cut, paired)
+            elif paired or spare >= 2:
+                regions[idx] = (cut, paired)
+                if not paired:
+                    spare -= 2
+
+        previous = regions.copy() if short_tails else {}
+        for idx, (cut, paired) in short_tails.items():
+            if not paired:
+                if spare < 2:
+                    continue
+                spare -= 2
             regions[idx] = (cut, paired)
         if not regions:
             return None
 
         # Partial splits can destroy complementary work in heterogeneous batches.
         # Aligned, fully split rows already achieve the mean. Otherwise compare
-        # the two peaks once and reuse the winning chunks during layout.
+        # the peaks and keep the old split if short tails would make it worse.
         exact = len(regions) == count and all(
             length % chunks == 0 and regions[idx][0] == self._prefill_topk - computed[idx]
             for idx, length in enumerate(lengths)
         )
-        original_peak = candidate_peak = 0
-        plan = []
-        for rank in range(size):
-            original = list(self._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling))
-            candidate = list(self._split_prefill_regions(original, lengths, regions))
-            plan.append(candidate)
-            if not exact:
-                original_peak = max(original_peak, self._capped_work(original, computed))
-                candidate_peak = max(candidate_peak, self._capped_work(candidate, computed))
-        if not exact and candidate_peak >= original_peak:
-            return None
-        return plan
+        original = [list(self._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)) for rank in range(size)]
+        if exact:
+            return [list(self._split_prefill_regions(row, lengths, regions)) for row in original]
+
+        candidates = [previous, regions] if previous and len(previous) < len(regions) else [regions]
+        best = None
+        peak = max(self._capped_work(row, computed) for row in original)
+        for splits in candidates:
+            plan = [list(self._split_prefill_regions(row, lengths, splits)) for row in original]
+            cost = max(self._capped_work(row, computed) for row in plan)
+            if cost < peak:
+                best, peak = plan, cost
+        return best
 
     def _build_batch_layout(
         self,
